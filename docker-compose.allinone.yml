@@ -1,0 +1,61 @@
+# All-in-one deployment: one Postgres container and one Go binary that serves
+# the API, the web UI, the worker and the Telegram bot.
+name: itsaplan-allinone
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: itsaplan
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-secret}
+      POSTGRES_DB: itsaplan
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U itsaplan"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  app:
+    build: .
+    image: itsaplan-go:latest
+    restart: unless-stopped
+    command: ["all"]
+    environment:
+      MODE: all
+      ADDR: :8080
+      DATABASE_URL: postgres://itsaplan:${POSTGRES_PASSWORD:-secret}@postgres:5432/itsaplan?sslmode=disable
+      APP_NAME: ${APP_NAME:-It's a Plan}
+      APP_URL: ${APP_URL:-http://localhost:8080}
+      APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY:-}
+      ALLOW_SIGNUP: ${ALLOW_SIGNUP:-true}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      STORAGE_DIR: /data/uploads
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      AGENT_MODEL: ${AGENT_MODEL:-gpt-4o-mini}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-It's a Plan <no-reply@itsaplan.local>}
+    volumes:
+      - uploads:/data/uploads
+    ports:
+      - "${PORT:-8080}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 20s
+
+volumes:
+  pgdata:
+  uploads:

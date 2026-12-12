@@ -1,0 +1,94 @@
+# Split deployment: one container per component, all from the same image.
+name: itsaplan
+
+x-env: &env
+  DATABASE_URL: postgres://itsaplan:${POSTGRES_PASSWORD:-secret}@postgres:5432/itsaplan?sslmode=disable
+  APP_NAME: ${APP_NAME:-It's a Plan}
+  APP_URL: ${APP_URL:-http://localhost:3000}
+  API_URL: http://api:8080
+  APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY:-}
+  ALLOW_SIGNUP: ${ALLOW_SIGNUP:-true}
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+  AGENT_MODEL: ${AGENT_MODEL:-gpt-4o-mini}
+  SMTP_HOST: ${SMTP_HOST:-}
+  SMTP_PORT: ${SMTP_PORT:-587}
+  SMTP_USER: ${SMTP_USER:-}
+  SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+  SMTP_FROM: ${SMTP_FROM:-It's a Plan <no-reply@itsaplan.local>}
+
+x-app: &app
+  build: .
+  image: itsaplan-go:latest
+  restart: unless-stopped
+  environment: *env
+  depends_on:
+    postgres:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: itsaplan
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-secret}
+      POSTGRES_DB: itsaplan
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U itsaplan"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    ports:
+      - "127.0.0.1:5432:5432"
+
+  migrate:
+    <<: *app
+    restart: "no"
+    command: ["migrate"]
+
+  api:
+    <<: *app
+    command: ["api"]
+    volumes:
+      - uploads:/data/uploads
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 20s
+
+  worker:
+    <<: *app
+    command: ["worker"]
+    volumes:
+      - uploads:/data/uploads
+
+  bot:
+    <<: *app
+    command: ["bot"]
+
+  web:
+    <<: *app
+    restart: unless-stopped
+    command: ["web"]
+    environment:
+      <<: *env
+      MODE: web
+      ADDR: :3000
+      API_URL: http://api:8080
+      APP_URL: ${APP_URL:-http://localhost:3000}
+    ports:
+      - "${PORT:-3000}:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  uploads:

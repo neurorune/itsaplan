@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en" class="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>{{.AppName}}</title>
+<link rel="icon" href="/favicon.ico" type="image/svg+xml">
+<link rel="stylesheet" href="/static/app.css">
+<script>
+window.__BOOT__ = {
+  appName: {{.AppName}},
+  version: {{.Version}},
+  appURL: {{.AppURL}},
+  route: {{.Route}},
+  share: {{.Share}},
+  shareToken: {{.ShareTkn}}
+};
+</script>
+<script src="/static/core.js" defer></script>
+<script src="/static/pages.js" defer></script>
+<script src="/static/project.js" defer></script>
+<script src="/static/issue.js" defer></script>
+</head>
+<body>
+<div id="root"><div class="boot"><div class="spinner"></div><span>Loading {{.AppName}}…</span></div></div>
+<div id="toasts" class="toasts"></div>
+<div id="modal-root"></div>
+</body>
+</html>
