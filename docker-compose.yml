@@ -1,0 +1,42 @@
+# All-in-one SQLite deployment: a single Go binary with an embedded web UI,
+# worker and Telegram bot. No database server, no extra containers.
+name: itsaplan-sqlite
+
+services:
+  app:
+    build: .
+    image: itsaplan-sqlite:latest
+    restart: unless-stopped
+    environment:
+      MODE: all
+      ADDR: :8080
+      DB_PATH: /data/itsaplan.db
+      APP_NAME: ${APP_NAME:-It's a Plan}
+      APP_URL: ${APP_URL:-http://localhost:8080}
+      APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY:-}
+      ALLOW_SIGNUP: ${ALLOW_SIGNUP:-true}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      STORAGE_DIR: /data/uploads
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      AGENT_MODEL: ${AGENT_MODEL:-gpt-4o-mini}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-It's a Plan <no-reply@itsaplan.local>}
+    volumes:
+      # One volume holds the SQLite database and uploaded files.
+      - itsaplan-data:/data
+    ports:
+      - "${PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 20s
+
+volumes:
+  itsaplan-data:

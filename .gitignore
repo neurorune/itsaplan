@@ -1,0 +1,18 @@
+# env & local data
+.env
+.env.*
+!.env.example
+data/
+uploads/
+bin/
+tmp/
+*.log
+
+# build & editor
+itsaplan
+.DS_Store
+.idea/
+.vscode/
+
+# test artifacts
+coverage.out
