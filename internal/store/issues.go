@@ -508,7 +508,7 @@ func (s *Store) SearchIssues(ctx context.Context, projectIDs []int, q string, li
 func (s *Store) AddComment(ctx context.Context, issueID *int, initiativeID *int, actor *User, body string, replyTo *int) (*Activity, error) {
 	var a Activity
 	err := s.Pool.QueryRow(ctx, `INSERT INTO issue_activity(issue_id,initiative_id,kind,reply_to_id,actor_user_id,actor_name,actor_source,body,payload,created_at)
-		VALUES($1,$2,'comment',$3,$4,$5,'user',$6,'{}'::jsonb,now()) RETURNING id,created_at`,
+		VALUES($1,$2,'comment',$3,$4,$5,'user',$6,'{}',now()) RETURNING id,created_at`,
 		NullInt(issueID), NullInt(initiativeID), NullInt(replyTo), actor.ID, actor.Name, body).Scan(&a.ID, &a.CreatedAt)
 	if err != nil {
 		return nil, err
