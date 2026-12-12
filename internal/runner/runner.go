@@ -98,12 +98,11 @@ func Main(mode string) {
 	}
 
 	// api and all serve HTTP (API + embedded web UI).
-	a, err := app.New(ctx, cfg, log, true)
+	a, err := app.New(cfg, log, true, st)
 	if err != nil {
 		log.Error("build app", "err", err)
 		os.Exit(1)
 	}
-	defer a.Close()
 
 	srv := &http.Server{
 		Addr:              cfg.Addr,
