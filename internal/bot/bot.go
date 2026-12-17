@@ -27,16 +27,22 @@ func New(cfg *config.Config, st *store.Store, log *slog.Logger) *Bot {
 	if strings.TrimSpace(cfg.TelegramToken) == "" {
 		return nil
 	}
-	return &Bot{cfg: cfg, st: st, log: log, tg: telegram.New(cfg.TelegramToken)}
+	tg := telegram.New(cfg.TelegramToken)
+	if strings.TrimSpace(cfg.TelegramBaseURL) != "" {
+		tg.BaseURL = cfg.TelegramBaseURL
+	}
+	return &Bot{cfg: cfg, st: st, log: log, tg: tg}
 }
 
-// Run polls until the context is canceled.
+// Run polls until the context is canceled. The long-poll offset is persisted
+// so a restart does not replay old updates.
 func (b *Bot) Run(ctx context.Context) {
 	if b == nil {
 		return
 	}
 	b.log.Info("telegram bot polling")
-	var offset int64
+	b.publishCommands(ctx)
+	offset := b.st.TelegramBotOffset(ctx)
 	backoff := time.Second
 	for {
 		select {
@@ -61,19 +67,44 @@ func (b *Bot) Run(ctx context.Context) {
 			continue
 		}
 		backoff = time.Second
+		changed := false
 		for _, u := range updates {
 			if u.UpdateID >= offset {
 				offset = u.UpdateID + 1
+				changed = true
 			}
 			if u.Message != nil {
 				b.handle(ctx, u)
 			}
 		}
+		if changed {
+			if err := b.st.SetTelegramBotOffset(ctx, offset); err != nil {
+				b.log.Debug("persist telegram offset", "err", err)
+			}
+		}
+	}
+}
+
+// publishCommands updates the Telegram command menu; failures are logged and
+// ignored.
+func (b *Bot) publishCommands(ctx context.Context) {
+	err := b.tg.SetMyCommands(ctx, []telegram.BotCommand{
+		{Command: "issues", Description: "Your open issues"},
+		{Command: "issue", Description: "Details for KEY-12"},
+		{Command: "search", Description: "Search issues and docs"},
+		{Command: "unlink", Description: "Disconnect this Telegram chat"},
+		{Command: "help", Description: "Show commands"},
+	})
+	if err != nil {
+		b.log.Debug("telegram setMyCommands", "err", err)
 	}
 }
 
 func (b *Bot) handle(ctx context.Context, u telegram.Update) {
 	m := u.Message
+	if m == nil {
+		return
+	}
 	chatID := m.Chat.ID
 	text := strings.TrimSpace(m.Text)
 	username, firstName := "", ""
@@ -84,6 +115,9 @@ func (b *Bot) handle(ctx context.Context, u telegram.Update) {
 		return
 	}
 	fields := strings.Fields(text)
+	if len(fields) == 0 {
+		return
+	}
 	cmd := strings.ToLower(strings.SplitN(fields[0], "@", 2)[0])
 	switch cmd {
 	case "/start":
@@ -101,9 +135,9 @@ func (b *Bot) handle(ctx context.Context, u telegram.Update) {
 			b.reply(ctx, chatID, fmt.Sprintf("Connected, %s. You will get notifications here. Try /issues or /help.", name))
 			return
 		}
-		b.reply(ctx, chatID, "Hi! This is the "+b.cfg.AppName+" bot.\n\nConnect your account from Settings → Notifications, then open the link it gives you.\n\nCommands: /issues, /issue KEY-1, /help")
+		b.reply(ctx, chatID, "Hi! This is the "+b.cfg.AppName+" bot.\n\nConnect your account from Settings → Notifications, then open the link it gives you.\n\nCommands: /issues, /issue KEY-1, /search query, /unlink, /help")
 	case "/help":
-		b.reply(ctx, chatID, b.cfg.AppName+" bot\n\n/issues — your open issues\n/issue KEY-12 — details for one issue\n/help — this message")
+		b.reply(ctx, chatID, b.cfg.AppName+" bot\n\n/issues — your open issues\n/issue KEY-12 — details for one issue\n/search query — search issues, docs and projects\n/unlink — disconnect this chat\n/help — this message")
 	case "/issues":
 		b.listIssues(ctx, chatID)
 	case "/issue":
@@ -112,6 +146,15 @@ func (b *Bot) handle(ctx context.Context, u telegram.Update) {
 			return
 		}
 		b.showIssue(ctx, chatID, fields[1])
+	case "/search":
+		query := strings.TrimSpace(strings.TrimPrefix(text, fields[0]))
+		if query == "" {
+			b.reply(ctx, chatID, "Usage: /search your words")
+			return
+		}
+		b.search(ctx, chatID, query)
+	case "/unlink":
+		b.unlink(ctx, chatID)
 	default:
 		b.reply(ctx, chatID, "Unknown command. Try /help.")
 	}
@@ -203,4 +246,71 @@ func (b *Bot) showIssue(ctx context.Context, chatID int64, ref string) {
 		return
 	}
 	b.reply(ctx, chatID, "Issue not found.")
+}
+
+// search runs the workspace-wide search limited to the user's projects.
+func (b *Bot) search(ctx context.Context, chatID int64, query string) {
+	user, err := b.st.UserByTelegramChat(ctx, chatID)
+	if err != nil {
+		b.reply(ctx, chatID, "Connect your account first: Settings → Notifications → Telegram.")
+		return
+	}
+	seen := map[string]bool{}
+	var lines []string
+	workspaces, _ := b.st.Workspaces(ctx, user.ID, false)
+	for _, ws := range workspaces {
+		projects, _ := b.st.ProjectsForUser(ctx, ws.ID, user.ID, b.st.IsWorkspaceManager(ctx, ws.ID, user.ID))
+		ids := make([]int, 0, len(projects))
+		for _, p := range projects {
+			ids = append(ids, p.ID)
+		}
+		if len(ids) == 0 {
+			continue
+		}
+		results, err := b.st.Search(ctx, ws.ID, ids, query, 10)
+		if err != nil {
+			b.log.Warn("telegram search", "err", err)
+			continue
+		}
+		for _, res := range results {
+			key := res.Type + ":" + strconv.Itoa(res.ID)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			switch res.Type {
+			case "issue":
+				lines = append(lines, fmt.Sprintf("• %s\n  %s", res.Subtitle, res.Title))
+			case "document":
+				lines = append(lines, fmt.Sprintf("• doc: %s\n  %s", res.Title, res.Subtitle))
+			default:
+				lines = append(lines, fmt.Sprintf("• project: %s (%s)", res.Title, res.Subtitle))
+			}
+			if len(lines) >= 15 {
+				break
+			}
+		}
+		if len(lines) >= 15 {
+			break
+		}
+	}
+	if len(lines) == 0 {
+		b.reply(ctx, chatID, "Nothing found for “"+query+"”.")
+		return
+	}
+	b.reply(ctx, chatID, "Search results for “"+query+"”:\n\n"+strings.Join(lines, "\n"))
+}
+
+func (b *Bot) unlink(ctx context.Context, chatID int64) {
+	user, err := b.st.UserByTelegramChat(ctx, chatID)
+	if err != nil {
+		b.reply(ctx, chatID, "This chat is not connected to an account.")
+		return
+	}
+	if err := b.st.UnlinkTelegram(ctx, user.ID); err != nil {
+		b.log.Warn("telegram unlink", "err", err)
+		b.reply(ctx, chatID, "Could not disconnect right now. Try again later.")
+		return
+	}
+	b.reply(ctx, chatID, "Disconnected. You will no longer receive notifications in this chat. Reconnect any time from Settings → Notifications.")
 }

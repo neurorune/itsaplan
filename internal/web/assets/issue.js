@@ -386,19 +386,19 @@
         const x = d.issue;
         root.innerHTML = `<div class="page" style="max-width:820px;margin-top:30px">
           <div class="auth-brand" style="margin-bottom:18px"><span class="logo">P</span>${esc(IP.S.ws ? IP.S.ws.name : 'Shared issue')}</div>
-          <div class="small muted" style="margin-bottom:6px">${esc(x.key)} · ${esc(x.projectName || '')}</div>
+          <div class="small muted" style="margin-bottom:6px">${esc(x.identifier || x.key)} · ${esc(d.project?.project?.name || x.projectName || '')}</div>
           <h2 style="font-size:24px;letter-spacing:-.02em;margin:0 0 12px">${esc(x.title)}</h2>
-          <div class="row" style="gap:8px;margin-bottom:16px">${x.columnName ? `<span class="badge">${esc(x.columnName)}</span>` : ''}${IP.priorityBadge(x.priority)}${x.dueDate ? `<span class="small muted">Due ${esc(IP.fmtDate(x.dueDate))}</span>` : ''}</div>
+          <div class="row" style="gap:8px;margin-bottom:16px">${x.columnName || x.column?.name ? `<span class="badge">${esc(x.columnName || x.column.name)}</span>` : ''}${IP.priorityBadge(x.priority)}${x.dueDate ? `<span class="small muted">Due ${esc(IP.fmtDate(x.dueDate))}</span>` : ''}</div>
           <div class="desc" style="border:0">${esc(x.description || 'No description')}</div>
           <div class="sep"></div>
           <div class="label" style="margin-bottom:8px">Comments</div>
-          ${(d.comments || []).filter((c) => c.body).map((c) => `<div class="feed-item">${IP.avatar({ name: c.actorName })}<div class="body"><span class="who">${esc(c.actorName || 'Someone')}</span><span class="when">${esc(IP.timeAgo(c.createdAt))}</span><div class="feed-comment">${esc(c.body)}</div></div></div>`).join('') || '<div class="small muted">No comments.</div>'}
-          <div class="small muted" style="margin-top:24px">Shared with you from ${esc(IP.B.appName || "It's a Plan")}.</div>
+          ${(d.comments || d.feed || []).filter((c) => c.body).map((c) => `<div class="feed-item">${IP.avatar({ name: c.actorName })}<div class="body"><span class="who">${esc(c.actorName || 'Someone')}</span><span class="when">${esc(IP.timeAgo(c.createdAt))}</span><div class="feed-comment">${esc(c.body)}</div></div></div>`).join('') || '<div class="small muted">No comments.</div>'}
+          <div class="small muted" style="margin-top:24px">Shared with you from ${esc(IP.B.appName || "itsplan")}.</div>
         </div>`;
       } else if (kind === 'view') {
         const d = await api('/share/view/' + token);
-        root.innerHTML = `<div class="page" style="margin-top:24px"><h2 style="margin-bottom:4px">${esc(d.view.name)}</h2><p class="small muted" style="margin:0 0 16px">${esc(d.project.name)} · shared view</p>
-          <div class="section">${(d.issues || []).map((x) => `<div class="issue-row" onclick="IP.openIssue(${x.id})"><span class="key">${esc(x.key)}</span><span class="title">${esc(x.title)}</span><span class="meta">${x.columnName ? `<span class="badge">${esc(x.columnName)}</span>` : ''}${IP.priorityBadge(x.priority)}</span></div>`).join('') || '<div class="empty">Nothing here yet</div>'}</div></div>`;
+        root.innerHTML = `<div class="page" style="margin-top:24px"><h2 style="margin-bottom:4px">${esc(d.view.name)}</h2><p class="small muted" style="margin:0 0 16px">${esc(d.project?.project?.name || d.project?.name || '')} · shared view</p>
+          <div class="section">${(d.issues || []).map((x) => `<div class="issue-row" onclick="IP.openIssue(${x.id})"><span class="key">${esc(x.identifier || x.key)}</span><span class="title">${esc(x.title)}</span><span class="meta">${x.columnName || x.column?.name ? `<span class="badge">${esc(x.columnName || x.column.name)}</span>` : ''}${IP.priorityBadge(x.priority)}</span></div>`).join('') || '<div class="empty">Nothing here yet</div>'}</div></div>`;
       }
     } catch (e) {
       root.innerHTML = '<div class="boot" style="flex-direction:column"><div class="empty"><div class="icon-wrap">' + ic('alert') + '</div><div class="big">This shared page is unavailable</div><div>' + esc(e.message) + '</div></div></div>';

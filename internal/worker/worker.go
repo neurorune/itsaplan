@@ -1,28 +1,23 @@
-// Package worker runs background jobs: webhook delivery, agent runs, scheduled
-// prompts, notification fan-out and session cleanup.
+// Package worker runs background jobs: webhook delivery, notification outbox,
+// import jobs, issue reminders, agent runs, scheduled prompts and cleanup.
 package worker
 
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/robfig/cron/v3"
-
 	"github.com/neurorune/itsaplan/internal/config"
+	"github.com/neurorune/itsaplan/internal/mailer"
+	"github.com/neurorune/itsaplan/internal/security"
 	"github.com/neurorune/itsaplan/internal/store"
 	"github.com/neurorune/itsaplan/internal/telegram"
 )
@@ -34,37 +29,64 @@ type Worker struct {
 	log      *slog.Logger
 	http     *http.Client
 	telegram *telegram.Client
+	mail     *mailer.Mailer
+	cipher   *security.Cipher
 	name     string
 }
 
 // New builds a worker.
 func New(cfg *config.Config, st *store.Store, log *slog.Logger) *Worker {
-	w := &Worker{cfg: cfg, st: st, log: log, name: "worker-" + strconv.Itoa(time.Now().Nanosecond()%1000)}
+	w := &Worker{cfg: cfg, st: st, log: log, name: "worker-" + strconv.Itoa(time.Now().Nanosecond()%1000),
+		mail: mailer.New(cfg, log)}
+	allowed := append([]string(nil), cfg.SSRFAllowedHosts...)
 	w.http = &http.Client{
 		Timeout: 20 * time.Second,
 		Transport: &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,
-			DialContext:           safeDialContext,
+			DialContext:           security.NewSafeDialer(allowed, false),
 			ForceAttemptHTTP2:     true,
 			MaxIdleConns:          20,
 			IdleConnTimeout:       60 * time.Second,
 			TLSHandshakeTimeout:   10 * time.Second,
 			ResponseHeaderTimeout: 15 * time.Second,
 		},
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 3 {
-				return fmt.Errorf("too many redirects")
-			}
-			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
-				return fmt.Errorf("redirect to unsupported scheme")
-			}
-			return nil
-		},
+		CheckRedirect: security.RedirectPolicy(security.OutboundOptions{AllowHTTP: true, AllowedHosts: allowed}),
 	}
-	if cfg.TelegramToken != "" {
-		w.telegram = telegram.New(cfg.TelegramToken)
+	if ci, err := security.NewCipher(cfg.EncryptionKey); err == nil {
+		w.cipher = ci
+	} else {
+		log.Warn("worker cipher disabled", "err", err)
+		w.cipher, _ = security.NewCipher("")
+	}
+	if token := resolveTelegramToken(context.Background(), st, cfg); token != "" {
+		w.telegram = telegram.New(token)
+		if strings.TrimSpace(cfg.TelegramBaseURL) != "" {
+			w.telegram.BaseURL = cfg.TelegramBaseURL
+		}
 	}
 	return w
+}
+
+// resolveTelegramToken prefers the environment token and falls back to the
+// admin-managed god:telegram-settings row.
+func resolveTelegramToken(ctx context.Context, st *store.Store, cfg *config.Config) string {
+	if strings.TrimSpace(cfg.TelegramToken) != "" {
+		return strings.TrimSpace(cfg.TelegramToken)
+	}
+	raw, err := st.Setting(ctx, "god:telegram-settings")
+	if err != nil || raw == nil {
+		return ""
+	}
+	var m map[string]any
+	if json.Unmarshal(raw, &m) != nil {
+		return ""
+	}
+	for _, k := range []string{"botToken", "token", "telegramBotToken"} {
+		if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }
 
 // Run starts every loop and blocks until the context is canceled.
@@ -77,7 +99,15 @@ func (w *Worker) Run(ctx context.Context) {
 			w.loop(ctx, name, interval, fn)
 		}()
 	}
-	start("webhooks", 3*time.Second, w.deliverWebhooks)
+	poll := w.cfg.WorkerPollInterval
+	if poll <= 0 {
+		poll = 2 * time.Second
+	}
+	start("webhooks", intervalOr(w.cfg.WebhookPollInterval, 3*time.Second), w.deliverWebhooks)
+	start("notifications", 5*time.Second, w.processNotifications)
+	start("imports", intervalOr(w.cfg.ImportPollInterval, 3*time.Second), w.processImports)
+	start("reminders", intervalOr(w.cfg.ReminderInterval, time.Hour), w.processReminders)
+	start("webhook-cleanup", intervalOr(w.cfg.WebhookCleanupInterval, time.Hour), w.cleanupWebhooks)
 	start("sessions", time.Hour, func(ctx context.Context) {
 		if err := w.st.DeleteExpiredSessions(ctx); err != nil {
 			w.log.Warn("session cleanup", "err", err)
@@ -87,17 +117,26 @@ func (w *Worker) Run(ctx context.Context) {
 		if err := w.st.ReclaimStaleRuns(ctx); err != nil {
 			w.log.Warn("reclaim runs", "err", err)
 		}
+		if err := w.st.ReclaimStaleScheduleLeases(ctx); err != nil {
+			w.log.Warn("reclaim schedule leases", "err", err)
+		}
 	})
-	start("schedules", 20*time.Second, w.fireSchedules)
-	start("telegram", 10*time.Second, w.sendTelegram)
+	start("schedules", intervalOr(w.cfg.SchedulePollInterval, 20*time.Second), w.fireSchedules)
 	if w.cfg.OpenAIAPIKey != "" {
 		for i := 0; i < max(1, w.cfg.WorkerConcurrency); i++ {
-			start("agent-run", 2*time.Second, w.runAgent)
+			start("agent-run", intervalOr(w.cfg.AgentRunPollInterval, poll), w.runAgent)
 		}
 	} else {
 		w.log.Warn("agent runner disabled: OPENAI_API_KEY is not set")
 	}
 	wg.Wait()
+}
+
+func intervalOr(v, def time.Duration) time.Duration {
+	if v <= 0 {
+		return def
+	}
+	return v
 }
 
 func (w *Worker) loop(ctx context.Context, name string, interval time.Duration, fn func(context.Context)) {
@@ -120,135 +159,9 @@ func (w *Worker) loop(ctx context.Context, name string, interval time.Duration, 
 	}
 }
 
-// ---------------- webhooks ----------------
-
-func (w *Worker) deliverWebhooks(ctx context.Context) {
-	items, err := w.st.PendingWebhookDeliveries(ctx, 20)
-	if err != nil {
-		w.log.Warn("pending webhooks", "err", err)
-		return
-	}
-	for _, item := range items {
-		w.deliverOne(ctx, item)
-	}
-}
-
-func (w *Worker) deliverOne(ctx context.Context, item map[string]any) {
-	id, _ := item["id"].(int)
-	webhookID, _ := item["webhookId"].(int)
-	eventType, _ := item["eventType"].(string)
-	attempts, _ := item["attempts"].(int)
-	payload, _ := item["payload"].([]byte)
-	hook, err := w.st.WebhookByID(ctx, webhookID)
-	if err != nil {
-		_ = w.st.CompleteWebhookDelivery(ctx, id, false, 0, "", "webhook not found", time.Now().Add(time.Hour))
-		return
-	}
-	secret, _ := w.st.WebhookSecret(ctx, webhookID)
-	ts := time.Now().Unix()
-	mac := hmac.New(sha256.New, []byte(secret))
-	fmt.Fprintf(mac, "%d.", ts)
-	mac.Write(payload)
-	signature := fmt.Sprintf("t=%d,v1=%s", ts, hex.EncodeToString(mac.Sum(nil)))
-
-	status, body, errMsg, ok, retryable := w.postWebhook(ctx, hook.URL, eventType, id, signature, payload)
-	if ok {
-		_ = w.st.CompleteWebhookDelivery(ctx, id, true, status, truncate(body, 2000), "", time.Time{})
-		return
-	}
-	retryAt := time.Now().Add(backoff(attempts + 1))
-	if !retryable {
-		retryAt = time.Now().Add(24 * time.Hour)
-		attempts = 4
-	}
-	_ = w.st.CompleteWebhookDelivery(ctx, id, false, status, truncate(body, 2000), errMsg, retryAt)
-	if !retryable {
-		// Permanently fail by exhausting the retry budget.
-		_, _ = w.st.Pool.Exec(ctx, `UPDATE webhook_delivery SET status='failed' WHERE id=$1`, id)
-	}
-}
-
-func (w *Worker) postWebhook(ctx context.Context, rawURL, eventType string, id int, signature string, payload []byte) (int, string, string, bool, bool) {
-	u, err := url.Parse(rawURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return 0, "", "invalid webhook URL", false, false
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, bytes.NewReader(payload))
-	if err != nil {
-		return 0, "", err.Error(), false, false
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "itsaplan-webhooks/1")
-	req.Header.Set("X-Itsaplan-Event", eventType)
-	req.Header.Set("X-Itsaplan-Delivery", strconv.Itoa(id))
-	req.Header.Set("X-Itsaplan-Signature", signature)
-	res, err := w.http.Do(req)
-	if err != nil {
-		return 0, "", err.Error(), false, true
-	}
-	defer res.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(res.Body, 1<<16))
-	if res.StatusCode >= 200 && res.StatusCode < 300 {
-		return res.StatusCode, string(data), "", true, false
-	}
-	retryable := res.StatusCode == 408 || res.StatusCode == 429 || res.StatusCode >= 500
-	return res.StatusCode, string(data), fmt.Sprintf("HTTP %d", res.StatusCode), false, retryable
-}
-
-func backoff(attempt int) time.Duration {
-	switch attempt {
-	case 1:
-		return 15 * time.Second
-	case 2:
-		return time.Minute
-	case 3:
-		return 5 * time.Minute
-	case 4:
-		return 30 * time.Minute
-	}
-	return time.Hour
-}
-
-// ---------------- schedules ----------------
-
-func (w *Worker) fireSchedules(ctx context.Context) {
-	due, err := w.st.DueSchedules(ctx, 20)
-	if err != nil {
-		w.log.Warn("due schedules", "err", err)
-		return
-	}
-	for _, sc := range due {
-		if sc.Type == "column" {
-			continue
-		}
-		run := &store.AgentRun{AgentID: sc.AgentID, ProjectID: sc.ProjectID, ScheduleID: &sc.ID,
-			Trigger: "schedule", Prompt: sc.Prompt}
-		if err := w.st.EnqueueRun(ctx, run); err != nil {
-			w.log.Warn("enqueue scheduled run", "err", err)
-			continue
-		}
-		if sc.Type == "cron" && sc.Cron != nil {
-			schedule, err := cron.ParseStandard(*sc.Cron)
-			if err != nil {
-				w.log.Warn("parse cron", "cron", *sc.Cron, "err", err)
-				_ = w.st.MarkScheduleRun(ctx, sc.ID, nil)
-				continue
-			}
-			next := schedule.Next(time.Now())
-			_ = w.st.MarkScheduleRun(ctx, sc.ID, &next)
-		} else {
-			// One-shot: deactivate after enqueueing.
-			sc.Status = "completed"
-			sc.NextRunAt = nil
-			_ = w.st.UpdateSchedule(ctx, &sc)
-			_ = w.st.MarkScheduleRun(ctx, sc.ID, nil)
-		}
-	}
-}
-
 // ---------------- agent runs ----------------
 
-const defaultAgentInstructions = `You are an AI teammate inside It's a Plan, a project tracker. Be concise and concrete.
+const defaultAgentInstructions = `You are an AI teammate inside itsplan, a project tracker. Be concise and concrete.
 Use the issue context provided. Produce the requested work directly in your final answer.
 If you are unsure, state the assumptions you made.`
 
@@ -260,10 +173,17 @@ func (w *Worker) runAgent(ctx context.Context) {
 		}
 		return
 	}
-	runCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	timeout := intervalOr(w.cfg.AgentRunTimeout, 5*time.Minute)
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	output, inTok, outTok, err := w.executeRun(runCtx, run)
 	if err != nil {
+		maxAttempts := w.cfg.AgentRunMaxAttempts
+		if maxAttempts > 0 && run.Attempts < maxAttempts {
+			_ = w.st.RetryRun(ctx, run.ID, backoff(run.Attempts), err.Error())
+			w.log.Warn("agent run retried", "run", run.ID, "attempt", run.Attempts, "err", err)
+			return
+		}
 		_ = w.st.FinishRun(ctx, run.ID, "failed", "", 0, 0, err.Error())
 		w.log.Warn("agent run failed", "run", run.ID, "err", err)
 		return
@@ -371,37 +291,6 @@ func (w *Worker) issueContext(ctx context.Context, run *store.AgentRun) string {
 	return sb.String()
 }
 
-// ---------------- notifications ----------------
-
-func (w *Worker) sendTelegram(ctx context.Context) {
-	if w.telegram == nil {
-		return
-	}
-	items, err := w.st.PendingTelegramNotifications(ctx, 20)
-	if err != nil {
-		w.log.Warn("pending telegram", "err", err)
-		return
-	}
-	for _, n := range items {
-		var text string
-		switch n.Type {
-		case "issue.commented":
-			text = fmt.Sprintf("%s commented on %s", n.ActorName, n.IssueKey)
-		case "issue.assigned":
-			text = fmt.Sprintf("%s assigned you %s", n.ActorName, n.IssueKey)
-		default:
-			text = fmt.Sprintf("%s: %s", n.IssueKey, n.IssueTitle)
-		}
-		if n.IssueKey != "" {
-			text += "\n" + n.IssueTitle
-		}
-		if err := w.telegram.SendMessage(ctx, n.ChatID, text); err != nil {
-			w.log.Warn("telegram notification", "err", err)
-		}
-		_ = w.st.MarkTelegramSent(ctx, n.ID)
-	}
-}
-
 // ---------------- helpers ----------------
 
 func (w *Worker) postJSON(ctx context.Context, endpoint string, payload any, headers map[string]string) (int, []byte, error) {
@@ -426,6 +315,20 @@ func (w *Worker) postJSON(ctx context.Context, endpoint string, payload any, hea
 	return res.StatusCode, data, nil
 }
 
+func backoff(attempt int) time.Duration {
+	switch attempt {
+	case 1:
+		return 15 * time.Second
+	case 2:
+		return time.Minute
+	case 3:
+		return 5 * time.Minute
+	case 4:
+		return 30 * time.Minute
+	}
+	return time.Hour
+}
+
 func deref(s *string, def string) string {
 	if s == nil || *s == "" {
 		return def
@@ -438,43 +341,4 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n]
-}
-
-func isPrivateIP(ip net.IP) bool {
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsUnspecified() || ip.IsMulticast() || ip.IsInterfaceLocalMulticast() {
-		return true
-	}
-	// Block carrier-grade NAT and documentation ranges as well.
-	if ip4 := ip.To4(); ip4 != nil {
-		if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
-			return true
-		}
-		if ip4[0] == 169 && ip4[1] == 254 {
-			return true
-		}
-	}
-	return false
-}
-
-// safeDialContext resolves hosts and refuses private destinations (SSRF guard).
-func safeDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return nil, err
-	}
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	if err != nil {
-		return nil, err
-	}
-	if len(ips) == 0 {
-		return nil, fmt.Errorf("no addresses for %s", host)
-	}
-	for _, ipAddr := range ips {
-		if isPrivateIP(ipAddr.IP) {
-			return nil, fmt.Errorf("refusing to connect to private address %s", ipAddr.IP)
-		}
-	}
-	d := &net.Dialer{Timeout: 10 * time.Second}
-	return d.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
 }

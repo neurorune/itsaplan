@@ -7,11 +7,11 @@ import (
 
 // ---------------- cycles ----------------
 
-const cycleCols = `c.id,c.project_id,c.name,c.goal,c.start_date,c.end_date,c.completed_at,c.created_at`
+const cycleCols = `c.id,COALESCE(c.project_id,0),c.team_id,c.name,c.goal,c.start_date,c.end_date,c.completed_at,c.created_at,c.updated_at`
 
 func scanCycle(row Scanner) (*Cycle, error) {
 	var c Cycle
-	err := row.Scan(&c.ID, &c.ProjectID, &c.Name, &c.Goal, &c.StartDate, &c.EndDate, &c.CompletedAt, &c.CreatedAt, &c.Total, &c.Completed)
+	err := row.Scan(&c.ID, &c.ProjectID, &c.TeamID, &c.Name, &c.Goal, &c.StartDate, &c.EndDate, &c.CompletedAt, &c.CreatedAt, &c.UpdatedAt, &c.Total, &c.Completed)
 	return &c, err
 }
 
@@ -26,7 +26,7 @@ func (s *Store) Cycles(ctx context.Context, projectID int, includeCompleted bool
 	if !includeCompleted {
 		q += ` AND c.completed_at IS NULL`
 	}
-	q += ` ORDER BY c.start_date DESC`
+	q += ` ORDER BY c.start_date ASC, c.id ASC`
 	rows, err := s.Pool.Query(ctx, q, projectID)
 	if err != nil {
 		return nil, err
@@ -43,15 +43,116 @@ func (s *Store) Cycles(ctx context.Context, projectID int, includeCompleted bool
 	return out, rows.Err()
 }
 
+// TeamCycles lists a team's own cycles.
+func (s *Store) TeamCycles(ctx context.Context, teamID int, includeCompleted bool) ([]Cycle, error) {
+	q := cycleSelect + ` WHERE c.team_id=$1`
+	if !includeCompleted {
+		q += ` AND c.completed_at IS NULL`
+	}
+	q += ` ORDER BY c.start_date ASC, c.id ASC`
+	rows, err := s.Pool.Query(ctx, q, teamID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Cycle{}
+	for rows.Next() {
+		c, err := scanCycle(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *c)
+	}
+	return out, rows.Err()
+}
+
+// TeamRunsTeamCycles reports the team's cycle mode.
+func (s *Store) TeamRunsTeamCycles(ctx context.Context, teamID int) bool {
+	var on bool
+	s.Pool.QueryRow(ctx, `SELECT team_cycles FROM team WHERE id=$1`, teamID).Scan(&on)
+	return on
+}
+
+// SetTeamCycles stores a team's cycle mode.
+func (s *Store) SetTeamCycles(ctx context.Context, teamID int, on bool) error {
+	_, err := s.Pool.Exec(ctx, `UPDATE team SET team_cycles=$2 WHERE id=$1`, teamID, on)
+	return err
+}
+
+// CyclesLeavingMode lists unfinished cycles of the mode a switch leaves: a
+// team's own cycles when team cycles turn off, else the cycles of its projects.
+func (s *Store) CyclesLeavingMode(ctx context.Context, teamID int, switchingToTeam bool) (running, upcoming []Cycle, err error) {
+	where := `c.team_id=$1`
+	if switchingToTeam {
+		where = `c.project_id IN (SELECT id FROM project WHERE team_id=$1)`
+	}
+	rows, err := s.Pool.Query(ctx, cycleSelect+` WHERE `+where+` AND c.completed_at IS NULL ORDER BY c.start_date, c.id`, teamID)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	today := time.Now().UTC().Format("2006-01-02")
+	for rows.Next() {
+		c, err := scanCycle(rows)
+		if err != nil {
+			return nil, nil, err
+		}
+		if c.StartDate.Format("2006-01-02") <= today {
+			running = append(running, *c)
+		} else {
+			upcoming = append(upcoming, *c)
+		}
+	}
+	return running, upcoming, rows.Err()
+}
+
+// CycleModePreview counts what switching a team's cycle mode would do.
+func (s *Store) CycleModePreview(ctx context.Context, teamID int, switchingToTeam bool) (finishing, deleting, moving int, err error) {
+	running, upcoming, err := s.CyclesLeavingMode(ctx, teamID, switchingToTeam)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	for _, c := range running {
+		n, _ := s.CycleOpenIssues(ctx, c.ID)
+		moving += n
+	}
+	return len(running), len(upcoming), moving, nil
+}
+
+// CycleOpenIssues counts the open issues of a cycle.
+func (s *Store) CycleOpenIssues(ctx context.Context, cycleID int) (int, error) {
+	var n int
+	err := s.Pool.QueryRow(ctx, `SELECT count(*) FROM issue i JOIN project_column pc ON pc.id=i.column_id
+		WHERE i.cycle_id=$1 AND i.archived_at IS NULL AND pc.state_type NOT IN ('completed','canceled')`, cycleID).Scan(&n)
+	return n, err
+}
+
+// ProjectAndTeamCycles lists a project's cycles and its team's team cycles.
+func (s *Store) ProjectAndTeamCycles(ctx context.Context, projectID, teamID int, includeCompleted bool) ([]Cycle, error) {
+	out, err := s.Cycles(ctx, projectID, includeCompleted)
+	if err != nil {
+		return nil, err
+	}
+	teamCycles, err := s.TeamCycles(ctx, teamID, includeCompleted)
+	if err != nil {
+		return nil, err
+	}
+	return append(out, teamCycles...), nil
+}
+
 // CycleByID loads a cycle.
 func (s *Store) CycleByID(ctx context.Context, id int) (*Cycle, error) {
 	return One(s.Pool.QueryRow(ctx, cycleSelect+` WHERE c.id=$1`, id), scanCycle)
 }
 
-// CreateCycle inserts a cycle.
+// CreateCycle inserts a cycle of a project or a team.
 func (s *Store) CreateCycle(ctx context.Context, c *Cycle) error {
-	return s.Pool.QueryRow(ctx, `INSERT INTO cycle(project_id,name,goal,start_date,end_date,created_at,updated_at)
-		VALUES($1,$2,$3,$4,$5,now(),now()) RETURNING id,created_at`, c.ProjectID, c.Name, c.Goal, c.StartDate, c.EndDate).
+	var projectID any
+	if c.ProjectID > 0 {
+		projectID = c.ProjectID
+	}
+	return s.Pool.QueryRow(ctx, `INSERT INTO cycle(project_id,team_id,name,goal,start_date,end_date,created_at,updated_at)
+		VALUES($1,$2,$3,$4,$5,$6,now(),now()) RETURNING id,created_at`, projectID, NullInt(c.TeamID), c.Name, c.Goal, c.StartDate, c.EndDate).
 		Scan(&c.ID, &c.CreatedAt)
 }
 
@@ -78,16 +179,21 @@ func (s *Store) FinishCycle(ctx context.Context, id int) error {
 func (s *Store) TransferCycleIssues(ctx context.Context, from int, to *int) (int, error) {
 	var n int64
 	err := s.Tx(ctx, func(tx dbTx) error {
-		tag, err := tx.Exec(ctx, `UPDATE issue i SET cycle_id=$2, updated_at=now()
-			WHERE i.cycle_id=$1 AND i.archived_at IS NULL
-			AND NOT EXISTS (SELECT 1 FROM project_column pc WHERE pc.id=i.column_id AND pc.state_type='completed')`, from, NullInt(to))
+		open := `i.cycle_id=$1 AND i.archived_at IS NULL
+			AND NOT EXISTS (SELECT 1 FROM project_column pc WHERE pc.id=i.column_id AND pc.state_type='completed')`
+		if _, err := tx.Exec(ctx, `UPDATE issue_cycle SET left_at=now() WHERE left_at IS NULL
+			AND issue_id IN (SELECT i.id FROM issue i WHERE `+open+`)`, from); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `UPDATE issue i SET cycle_id=$2, updated_at=now() WHERE `+open, from, NullInt(to))
 		if err != nil {
 			return err
 		}
 		n = tag.RowsAffected()
 		if to != nil {
-			_, err = tx.Exec(ctx, `INSERT INTO issue_cycle(issue_id,cycle_id)
-				SELECT id,$2 FROM issue WHERE cycle_id=$2`, from, *to)
+			_, err = tx.Exec(ctx, `INSERT INTO issue_cycle(issue_id,cycle_id,entered_at)
+				SELECT i.id,$2,now() FROM issue i WHERE i.cycle_id=$2
+				AND NOT EXISTS (SELECT 1 FROM issue_cycle ic WHERE ic.issue_id=i.id AND ic.cycle_id=$2 AND ic.left_at IS NULL)`, *to)
 		}
 		return err
 	})
@@ -130,7 +236,7 @@ func (s *Store) Velocity(ctx context.Context, projectID int, limit int) ([]Cycle
 
 // ---------------- initiatives ----------------
 
-const initiativeCols = `x.id,x.project_id,x.title,x.description,x.status,x.owner_user_id,x.priority,x.start_date,x.target_date,x.position,x.created_at,x.updated_at`
+const initiativeCols = `x.id,x.project_id,x.team_id,x.title,x.description,x.status,x.owner_user_id,x.priority,x.start_date,x.target_date,x.position,x.created_at,x.updated_at`
 const initiativeSelect = `SELECT ` + initiativeCols + `,
 	(SELECT count(*) FROM issue i WHERE i.initiative_id=x.id AND i.archived_at IS NULL),
 	(SELECT count(*) FROM issue i JOIN project_column pc ON pc.id=i.column_id WHERE i.initiative_id=x.id AND pc.state_type='completed')
@@ -138,7 +244,7 @@ const initiativeSelect = `SELECT ` + initiativeCols + `,
 
 func scanInitiative(row Scanner) (*Initiative, error) {
 	var i Initiative
-	err := row.Scan(&i.ID, &i.ProjectID, &i.Title, &i.Description, &i.Status, &i.OwnerUserID, &i.Priority,
+	err := row.Scan(&i.ID, &i.ProjectID, &i.TeamID, &i.Title, &i.Description, &i.Status, &i.OwnerUserID, &i.Priority,
 		&i.StartDate, &i.TargetDate, &i.Position, &i.CreatedAt, &i.UpdatedAt, &i.Total, &i.Completed)
 	return &i, err
 }
@@ -175,17 +281,17 @@ func (s *Store) InitiativeByID(ctx context.Context, id int) (*Initiative, error)
 
 // CreateInitiative inserts an initiative.
 func (s *Store) CreateInitiative(ctx context.Context, i *Initiative) error {
-	return s.Pool.QueryRow(ctx, `INSERT INTO initiative(project_id,title,description,status,owner_user_id,priority,start_date,target_date,position,created_at,updated_at)
-		VALUES($1,$2,$3,$4,$5,$6,$7,$8,COALESCE((SELECT max(position)+1000 FROM initiative WHERE project_id=$1),1000),now(),now())
-		RETURNING id,created_at,updated_at`, i.ProjectID, i.Title, i.Description, i.Status, i.OwnerUserID, i.Priority,
+	return s.Pool.QueryRow(ctx, `INSERT INTO initiative(project_id,team_id,title,description,status,owner_user_id,priority,start_date,target_date,position,created_at,updated_at)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,COALESCE((SELECT max(position)+1000 FROM initiative WHERE project_id=$1),1000),now(),now())
+		RETURNING id,created_at,updated_at`, i.ProjectID, i.TeamID, i.Title, i.Description, i.Status, i.OwnerUserID, i.Priority,
 		i.StartDate, i.TargetDate).Scan(&i.ID, &i.CreatedAt, &i.UpdatedAt)
 }
 
 // UpdateInitiative saves an initiative.
 func (s *Store) UpdateInitiative(ctx context.Context, i *Initiative) error {
 	_, err := s.Pool.Exec(ctx, `UPDATE initiative SET title=$2,description=$3,status=$4,owner_user_id=$5,priority=$6,
-		start_date=$7,target_date=$8,position=$9,updated_at=now() WHERE id=$1`,
-		i.ID, i.Title, i.Description, i.Status, i.OwnerUserID, i.Priority, i.StartDate, i.TargetDate, i.Position)
+		start_date=$7,target_date=$8,position=$9,team_id=$10,updated_at=now() WHERE id=$1`,
+		i.ID, i.Title, i.Description, i.Status, i.OwnerUserID, i.Priority, i.StartDate, i.TargetDate, i.Position, i.TeamID)
 	return err
 }
 
@@ -216,13 +322,13 @@ func (s *Store) InitiativeStatusCounts(ctx context.Context, projectID int) (map[
 
 // ---------------- saved views ----------------
 
-const viewCols = `id,project_id,name,icon,filters,display,position,is_private,owner_user_id,share_token,created_at`
+const viewCols = `id,project_id,name,icon,filters,display,position,is_private,owner_user_id,share_token,share_extended,share_expires_at,created_at`
 
 func scanView(row Scanner) (*View, error) {
 	var v View
 	var filters, display []byte
 	err := row.Scan(&v.ID, &v.ProjectID, &v.Name, &v.Icon, &filters, &display, &v.Position, &v.IsPrivate,
-		&v.OwnerUserID, &v.ShareToken, &v.CreatedAt)
+		&v.OwnerUserID, &v.ShareToken, &v.ShareExtended, &v.ShareExpiresAt, &v.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -257,9 +363,12 @@ func (s *Store) ViewByID(ctx context.Context, id int) (*View, error) {
 	return One(s.Pool.QueryRow(ctx, `SELECT `+viewCols+` FROM project_view WHERE id=$1`, id), scanView)
 }
 
-// ViewByShareToken loads a shared view.
+// ViewByShareToken loads a shared view: a private view has no public link,
+// and an expired one is closed.
 func (s *Store) ViewByShareToken(ctx context.Context, token string) (*View, error) {
-	return One(s.Pool.QueryRow(ctx, `SELECT `+viewCols+` FROM project_view WHERE share_token::text=$1`, token), scanView)
+	return One(s.Pool.QueryRow(ctx, `SELECT `+viewCols+` FROM project_view
+		WHERE share_token::text=$1 AND is_private=false
+		  AND (share_expires_at IS NULL OR share_expires_at>now())`, token), scanView)
 }
 
 // CreateView inserts a saved view.
@@ -271,7 +380,7 @@ func (s *Store) CreateView(ctx context.Context, v *View) error {
 		v.Display = map[string]any{}
 	}
 	return s.Pool.QueryRow(ctx, `INSERT INTO project_view(project_id,name,icon,filters,display,position,is_private,owner_user_id,created_at)
-		VALUES($1,$2,$3,$4,$5,COALESCE((SELECT max(position)+1000 FROM project_view WHERE project_id=$1),1000),$6,$7,now())
+		VALUES($1,$2,$3,$4,$5,COALESCE((SELECT max(position)+1 FROM project_view WHERE project_id=$1),0),$6,$7,now())
 		RETURNING id,position,created_at`, v.ProjectID, v.Name, v.Icon, JSON(v.Filters), JSON(v.Display), v.IsPrivate, v.OwnerUserID).
 		Scan(&v.ID, &v.Position, &v.CreatedAt)
 }
@@ -289,9 +398,15 @@ func (s *Store) DeleteView(ctx context.Context, id int) error {
 	return err
 }
 
-// ShareView sets or clears a public share token.
-func (s *Store) ShareView(ctx context.Context, id int, token *string) error {
-	_, err := s.Pool.Exec(ctx, `UPDATE project_view SET share_token=$2 WHERE id=$1`, id, token)
+// ShareView sets or clears a view's public link. Clearing it also resets what
+// the link exposed and when it expired.
+func (s *Store) ShareView(ctx context.Context, id int, token *string, extended bool, expiresAt *time.Time) error {
+	if token == nil {
+		_, err := s.Pool.Exec(ctx, `UPDATE project_view SET share_token=NULL,share_extended=false,share_expires_at=NULL WHERE id=$1`, id)
+		return err
+	}
+	_, err := s.Pool.Exec(ctx, `UPDATE project_view SET share_token=$2,share_extended=$3,share_expires_at=$4 WHERE id=$1`,
+		id, token, extended, expiresAt)
 	return err
 }
 
@@ -585,9 +700,18 @@ func (s *Store) InitiativeAttachments(ctx context.Context, initiativeID int) ([]
 		if err := rows.Scan(&a.ID, &a.PublicID, &a.IssueID, &a.Filename, &a.ContentType, &a.SizeBytes, &a.CreatedAt); err != nil {
 			return nil, err
 		}
+		a.SetURL(initiativeAttachmentURL(a.PublicID))
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// initiativeAttachmentURL is the no-auth raw link for an initiative file.
+func initiativeAttachmentURL(publicID string) string {
+	if publicID == "" {
+		return ""
+	}
+	return "/initiative-attachments/" + publicID + "/raw"
 }
 
 // CreateInitiativeAttachment records an upload.
@@ -596,6 +720,7 @@ func (s *Store) CreateInitiativeAttachment(ctx context.Context, initiativeID int
 	err := s.Pool.QueryRow(ctx, `INSERT INTO initiative_attachment(initiative_id,storage_key,filename,content_type,size_bytes)
 		VALUES($1,$2,$3,$4,$5) RETURNING id,public_id::text,initiative_id,filename,content_type,size_bytes,created_at`,
 		initiativeID, key, filename, ct, size).Scan(&a.ID, &a.PublicID, &a.IssueID, &a.Filename, &a.ContentType, &a.SizeBytes, &a.CreatedAt)
+	a.SetURL(initiativeAttachmentURL(a.PublicID))
 	return &a, err
 }
 
@@ -606,6 +731,7 @@ func (s *Store) InitiativeAttachmentByPublicID(ctx context.Context, publicID str
 	err := s.Pool.QueryRow(ctx, `SELECT id,public_id::text,initiative_id,storage_key,filename,content_type,size_bytes,created_at
 		FROM initiative_attachment WHERE public_id::text=$1`, publicID).
 		Scan(&a.ID, &a.PublicID, &a.IssueID, &key, &a.Filename, &a.ContentType, &a.SizeBytes, &a.CreatedAt)
+	a.SetURL(initiativeAttachmentURL(a.PublicID))
 	return &a, key, err
 }
 
@@ -623,6 +749,15 @@ func (s *Store) CycleIssues(ctx context.Context, cycleID int) ([]IssueWithMeta, 
 		return nil, err
 	}
 	id := cycleID
+	if c.TeamID != nil {
+		projects, _ := s.ProjectsOfTeam(ctx, *c.TeamID)
+		out := []IssueWithMeta{}
+		for _, p := range projects {
+			list, _ := s.ListIssues(ctx, IssueFilter{ProjectID: p.ID, CycleID: &id, Limit: 500})
+			out = append(out, list...)
+		}
+		return out, nil
+	}
 	return s.ListIssues(ctx, IssueFilter{ProjectID: c.ProjectID, CycleID: &id, Limit: 500})
 }
 

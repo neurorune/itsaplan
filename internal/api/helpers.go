@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -17,6 +18,39 @@ func authUser(r *http.Request) *store.User { return auth.UserFrom(r.Context()) }
 
 func tokenURL(n int) string { return security.Token(n) }
 
+// trustedRedirect returns raw when it is a relative path or an absolute URL on
+// one of the instance's trusted origins, and fallback otherwise. Auth callbacks
+// come from the query string, so they must never be redirected to as-is.
+func (s *Server) trustedRedirect(raw, fallback string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return fallback
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fallback
+	}
+	if u.Scheme == "" && u.Host == "" {
+		if strings.HasPrefix(raw, "/") && !strings.HasPrefix(raw, "//") {
+			return raw
+		}
+		return fallback
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fallback
+	}
+	for _, origin := range s.Cfg.TrustedOrigins() {
+		allowed, err := url.Parse(origin)
+		if err != nil || allowed.Host == "" {
+			continue
+		}
+		if strings.EqualFold(u.Host, allowed.Host) && strings.EqualFold(u.Scheme, allowed.Scheme) {
+			return raw
+		}
+	}
+	return fallback
+}
+
 func decodeBase64(s string) ([]byte, error) {
 	if b, err := base64.StdEncoding.DecodeString(s); err == nil {
 		return b, nil
@@ -27,13 +61,27 @@ func decodeBase64(s string) ([]byte, error) {
 	return base64.URLEncoding.DecodeString(s)
 }
 
-// importFromURL downloads a remote file into storage.
+// importFromURL downloads a remote file into storage. The URL is user-supplied,
+// so it is checked against the SSRF policy before any request, and every
+// connection (redirects included) goes through the safe dialer.
 func (s *Server) importFromURL(r *http.Request, issueID int, rawURL, filename string) (*store.Attachment, error) {
-	if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
-		return nil, badRequest("Only http(s) URLs are supported")
+	opts := security.OutboundOptions{AllowHTTP: true, AllowedHosts: s.Cfg.SSRFAllowedHosts}
+	u, _, err := security.ValidateOutboundURL(r.Context(), rawURL, opts)
+	if err != nil {
+		return nil, badRequest("That URL is not allowed")
 	}
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Get(rawURL)
+	client := &http.Client{
+		Timeout:   30 * time.Second,
+		Transport: &http.Transport{DialContext: security.NewSafeDialer(s.Cfg.SSRFAllowedHosts, false)},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return fmt.Errorf("too many redirects")
+			}
+			_, _, err := security.ValidateOutboundURL(req.Context(), req.URL.String(), opts)
+			return err
+		},
+	}
+	resp, err := client.Get(u.String())
 	if err != nil {
 		return nil, badRequest("Could not download that file: %v", err)
 	}

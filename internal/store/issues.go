@@ -636,10 +636,14 @@ type TimelineItem struct {
 	LeftAt     *time.Time `json:"leftAt,omitempty"`
 }
 
-// IssueTimeline returns state history.
+// IssueTimeline returns state history. The status carries the column's current
+// name and state type, falling back to the snapshot recorded when the issue
+// entered it (a deleted column keeps the name it had at the time).
 func (s *Store) IssueTimeline(ctx context.Context, issueID int) ([]TimelineItem, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT column_id,column_name,state_type,entered_at,left_at FROM issue_status
-		WHERE issue_id=$1 ORDER BY entered_at,id`, issueID)
+	rows, err := s.Pool.Query(ctx, `SELECT st.column_id,COALESCE(c.name,st.column_name),
+		COALESCE(c.state_type,st.state_type),st.entered_at,st.left_at
+		FROM issue_status st LEFT JOIN project_column c ON c.id=st.column_id
+		WHERE st.issue_id=$1 ORDER BY st.entered_at,st.id`, issueID)
 	if err != nil {
 		return nil, err
 	}
@@ -702,7 +706,7 @@ func (s *Store) UnlinkIssues(ctx context.Context, source, linkID int) error {
 
 // Checklists lists an issue's checklists with items.
 func (s *Store) Checklists(ctx context.Context, issueID int) ([]Checklist, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT id,title FROM issue_checklist WHERE issue_id=$1 ORDER BY position,id`, issueID)
+	rows, err := s.Pool.Query(ctx, `SELECT id,title,position FROM issue_checklist WHERE issue_id=$1 ORDER BY position,id`, issueID)
 	if err != nil {
 		return nil, err
 	}
@@ -710,7 +714,7 @@ func (s *Store) Checklists(ctx context.Context, issueID int) ([]Checklist, error
 	var out []Checklist
 	for rows.Next() {
 		var c Checklist
-		if err := rows.Scan(&c.ID, &c.Title); err != nil {
+		if err := rows.Scan(&c.ID, &c.Title, &c.Position); err != nil {
 			return nil, err
 		}
 		c.Items = []ChecklistItem{}
@@ -722,7 +726,7 @@ func (s *Store) Checklists(ctx context.Context, issueID int) ([]Checklist, error
 	if len(out) == 0 {
 		return out, nil
 	}
-	items, err := s.Pool.Query(ctx, `SELECT i.id,i.checklist_id,i.title,i.done FROM issue_checklist_item i
+	items, err := s.Pool.Query(ctx, `SELECT i.id,i.checklist_id,i.title,i.done,i.position FROM issue_checklist_item i
 		JOIN issue_checklist c ON c.id=i.checklist_id WHERE c.issue_id=$1 ORDER BY i.position,i.id`, issueID)
 	if err != nil {
 		return nil, err
@@ -735,15 +739,59 @@ func (s *Store) Checklists(ctx context.Context, issueID int) ([]Checklist, error
 	for items.Next() {
 		var id, checklistID int
 		var it ChecklistItem
-		if err := items.Scan(&id, &checklistID, &it.Title, &it.Done); err != nil {
+		if err := items.Scan(&id, &checklistID, &it.Content, &it.Done, &it.Position); err != nil {
 			return nil, err
 		}
 		it.ID = id
+		it.Title = it.Content
 		if i, ok := idx[checklistID]; ok {
 			out[i].Items = append(out[i].Items, it)
 		}
 	}
 	return out, items.Err()
+}
+
+// ChecklistByID loads one checklist with its items.
+func (s *Store) ChecklistByID(ctx context.Context, id int) (*Checklist, error) {
+	var c Checklist
+	if err := s.Pool.QueryRow(ctx, `SELECT id,title,position FROM issue_checklist WHERE id=$1`, id).
+		Scan(&c.ID, &c.Title, &c.Position); err != nil {
+		return nil, err
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT id,title,done,position FROM issue_checklist_item
+		WHERE checklist_id=$1 ORDER BY position,id`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	c.Items = []ChecklistItem{}
+	for rows.Next() {
+		var it ChecklistItem
+		if err := rows.Scan(&it.ID, &it.Content, &it.Done, &it.Position); err != nil {
+			return nil, err
+		}
+		it.Title = it.Content
+		c.Items = append(c.Items, it)
+	}
+	return &c, rows.Err()
+}
+
+// ChecklistItems lists the items of one checklist in display order.
+func (s *Store) ChecklistItems(ctx context.Context, checklistID int) ([]ChecklistItem, error) {
+	c, err := s.ChecklistByID(ctx, checklistID)
+	if err != nil {
+		return nil, err
+	}
+	return c.Items, nil
+}
+
+// ChecklistItemByID loads one item.
+func (s *Store) ChecklistItemByID(ctx context.Context, id int) (*ChecklistItem, error) {
+	var it ChecklistItem
+	err := s.Pool.QueryRow(ctx, `SELECT id,title,done,position FROM issue_checklist_item WHERE id=$1`, id).
+		Scan(&it.ID, &it.Content, &it.Done, &it.Position)
+	it.Title = it.Content
+	return &it, err
 }
 
 // CreateChecklist adds a checklist.
@@ -766,19 +814,19 @@ func (s *Store) DeleteChecklist(ctx context.Context, id int) error {
 	return err
 }
 
-// AddChecklistItem appends an item.
-func (s *Store) AddChecklistItem(ctx context.Context, checklistID int, title string) (int, error) {
+// AddChecklistItem appends an item. The database column stays "title".
+func (s *Store) AddChecklistItem(ctx context.Context, checklistID int, content string) (int, error) {
 	var id int
 	err := s.Pool.QueryRow(ctx, `INSERT INTO issue_checklist_item(checklist_id,title,position)
 		VALUES($1,$2,COALESCE((SELECT max(position)+100 FROM issue_checklist_item WHERE checklist_id=$1),100)) RETURNING id`,
-		checklistID, title).Scan(&id)
+		checklistID, content).Scan(&id)
 	return id, err
 }
 
 // UpdateChecklistItem toggles or renames an item.
-func (s *Store) UpdateChecklistItem(ctx context.Context, id int, title *string, done *bool) error {
-	if title != nil {
-		if _, err := s.Pool.Exec(ctx, `UPDATE issue_checklist_item SET title=$2 WHERE id=$1`, id, *title); err != nil {
+func (s *Store) UpdateChecklistItem(ctx context.Context, id int, content *string, done *bool) error {
+	if content != nil {
+		if _, err := s.Pool.Exec(ctx, `UPDATE issue_checklist_item SET title=$2 WHERE id=$1`, id, *content); err != nil {
 			return err
 		}
 	}
@@ -863,27 +911,18 @@ func (s *Store) IssueCycleHistory(ctx context.Context, issueID int) ([]map[strin
 
 // RunsForIssue lists agent runs for an issue.
 func (s *Store) RunsForIssue(ctx context.Context, issueID int) ([]AgentRun, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT r.id,r.agent_id,r.project_id,r.issue_id,r.schedule_id,r.trigger,r.prompt,r.thread_id,
-		r.status,r.attempts,r.claimed_by,r.last_error,r.output,r.input_tokens,r.output_tokens,r.started_at,r.finished_at,r.created_at,
-		u.name,a.username,i.title,p.key||'-'||i.sequence_number
-		FROM agent_run r JOIN ai_agent a ON a.id=r.agent_id JOIN "user" u ON u.id=a.user_id
-		JOIN project p ON p.id=r.project_id LEFT JOIN issue i ON i.id=r.issue_id
-		WHERE r.issue_id=$1 ORDER BY r.id DESC`, issueID)
+	rows, err := s.Pool.Query(ctx, runSelect+` WHERE r.issue_id=$1 ORDER BY r.id DESC`, issueID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := []AgentRun{}
 	for rows.Next() {
-		var r AgentRun
-		var agentName, agentUsername string
-		if err := rows.Scan(&r.ID, &r.AgentID, &r.ProjectID, &r.IssueID, &r.ScheduleID, &r.Trigger, &r.Prompt, &r.ThreadID,
-			&r.Status, &r.Attempts, &r.ClaimedBy, &r.LastError, &r.Output, &r.InputTokens, &r.OutputTokens, &r.StartedAt,
-			&r.FinishedAt, &r.CreatedAt, &agentName, &agentUsername, &r.IssueTitle, &r.IssueKey); err != nil {
+		r, err := scanRun(rows)
+		if err != nil {
 			return nil, err
 		}
-		r.AgentName, r.AgentUsername = agentName, agentUsername
-		out = append(out, r)
+		out = append(out, *r)
 	}
 	return out, rows.Err()
 }
@@ -903,5 +942,13 @@ func (s *Store) ShareIssue(ctx context.Context, issueID int, token *string, exte
 func (s *Store) ChecklistIssueID(ctx context.Context, id int) (int, error) {
 	var issueID int
 	err := s.Pool.QueryRow(ctx, `SELECT issue_id FROM issue_checklist WHERE id=$1`, id).Scan(&issueID)
+	return issueID, err
+}
+
+// ChecklistItemIssueID returns the issue that owns a checklist item.
+func (s *Store) ChecklistItemIssueID(ctx context.Context, id int) (int, error) {
+	var issueID int
+	err := s.Pool.QueryRow(ctx, `SELECT c.issue_id FROM issue_checklist_item i
+		JOIN issue_checklist c ON c.id=i.checklist_id WHERE i.id=$1`, id).Scan(&issueID)
 	return issueID, err
 }

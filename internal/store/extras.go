@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"time"
 )
 
@@ -13,14 +15,15 @@ type Role struct {
 	TeamID      *int           `json:"teamId,omitempty"`
 	Name        string         `json:"name"`
 	IsDefault   bool           `json:"isDefault"`
+	System      bool           `json:"system"`
 	Permissions map[string]any `json:"permissions"`
 	CreatedAt   time.Time      `json:"createdAt"`
 }
 
-// Roles lists the roles of a team.
+// Roles lists the roles a team assigns: the system roles and its own.
 func (s *Store) Roles(ctx context.Context, teamID int) ([]Role, error) {
 	rows, err := s.Pool.Query(ctx, `SELECT id,team_id,name,is_default,permissions,created_at
-		FROM team_role WHERE team_id=$1 ORDER BY is_default DESC,id`, teamID)
+		FROM team_role WHERE team_id=$1 OR team_id IS NULL ORDER BY team_id IS NOT NULL, is_default DESC,id`, teamID)
 	if err != nil {
 		return nil, err
 	}
@@ -32,6 +35,7 @@ func (s *Store) Roles(ctx context.Context, teamID int) ([]Role, error) {
 		if err := rows.Scan(&r.ID, &r.TeamID, &r.Name, &r.IsDefault, &perm, &r.CreatedAt); err != nil {
 			return nil, err
 		}
+		r.System = r.TeamID == nil
 		r.Permissions = map[string]any{}
 		DecodeJSON(perm, &r.Permissions)
 		out = append(out, r)
@@ -48,6 +52,7 @@ func (s *Store) RoleByID(ctx context.Context, id int) (*Role, error) {
 	if err != nil {
 		return nil, err
 	}
+	r.System = r.TeamID == nil
 	r.Permissions = map[string]any{}
 	DecodeJSON(perm, &r.Permissions)
 	return &r, nil
@@ -104,6 +109,14 @@ type Invite struct {
 
 const inviteCols = `i.id, i.token::text, i.team_id, i.project_id, i.email, i.team_role, i.project_role,
 	i.status, i.invited_by_user_id, i.created_at, i.responded_at`
+
+// inviteColsReturning is inviteCols without the `i.` alias: RETURNING clauses of
+// INSERT/UPDATE statements have no `i` table alias to resolve.
+const inviteColsReturning = `id, token::text, team_id, project_id, email, team_role, project_role,
+	status, invited_by_user_id, created_at, responded_at`
+
+// ErrInvitePending reports that a pending invite for the email already exists.
+var ErrInvitePending = errors.New("a pending invite for this email already exists")
 
 func scanInvite(row Scanner) (Invite, error) {
 	var v Invite
@@ -193,8 +206,11 @@ func (s *Store) CreateInvite(ctx context.Context, teamID int, projectID *int, em
 	v, err := scanInvite(s.Pool.QueryRow(ctx, `INSERT INTO team_invite(team_id,project_id,email,team_role,project_role,role_id,invited_by_user_id)
 		VALUES($1,$2,lower($3),$4,$5,$6,$7)
 		ON CONFLICT DO NOTHING
-		RETURNING `+inviteCols, teamID, projectID, email, teamRole, projectRole, roleID, invitedBy))
+		RETURNING `+inviteColsReturning, teamID, projectID, email, teamRole, projectRole, roleID, invitedBy))
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrInvitePending
+		}
 		return nil, err
 	}
 	return &v, nil
@@ -231,7 +247,7 @@ func (s *Store) RespondInvite(ctx context.Context, id int, userID, status string
 	var v Invite
 	err := s.Tx(ctx, func(tx dbTx) error {
 		row := tx.QueryRow(ctx, `UPDATE team_invite SET status=$2,accepted_by_user_id=$3,responded_at=now()
-			WHERE id=$1 AND status='pending' RETURNING `+inviteCols, id, status, userID)
+			WHERE id=$1 AND status='pending' RETURNING `+inviteColsReturning, id, status, userID)
 		got, err := scanInvite(row)
 		if err != nil {
 			return err
@@ -397,7 +413,7 @@ func (s *Store) ReorderColumns(ctx context.Context, projectID int, ids []int) er
 func (s *Store) ReorderChecklistItems(ctx context.Context, checklistID int, ids []int) error {
 	return s.Tx(ctx, func(tx dbTx) error {
 		for i, id := range ids {
-			if _, err := tx.Exec(ctx, `UPDATE checklist_item SET position=$3 WHERE id=$1 AND checklist_id=$2`,
+			if _, err := tx.Exec(ctx, `UPDATE issue_checklist_item SET position=$3 WHERE id=$1 AND checklist_id=$2`,
 				id, checklistID, float64(i)); err != nil {
 				return err
 			}

@@ -28,7 +28,7 @@ type Server struct {
 	Cfg     *config.Config
 	Auth    *auth.Authenticator
 	Cipher  *security.Cipher
-	Storage *storage.Local
+	Storage storage.BlobStore
 	Mail    *mailer.Mailer
 	Logger  *slog.Logger
 	// Web serves the browser application shell for HTML requests.
@@ -36,7 +36,7 @@ type Server struct {
 }
 
 // New builds the API server.
-func New(st *store.Store, cfg *config.Config, au *auth.Authenticator, ci *security.Cipher, blob *storage.Local, mail *mailer.Mailer, log *slog.Logger) *Server {
+func New(st *store.Store, cfg *config.Config, au *auth.Authenticator, ci *security.Cipher, blob storage.BlobStore, mail *mailer.Mailer, log *slog.Logger) *Server {
 	return &Server{Store: st, Cfg: cfg, Auth: au, Cipher: ci, Storage: blob, Mail: mail, Logger: log}
 }
 
@@ -52,6 +52,9 @@ func (s *Server) Handler() http.Handler {
 	s.registerAgents(mux)
 	s.registerMisc(mux)
 	s.registerParity(mux)
+	s.registerWebCompat(mux)
+	s.registerBackendB(mux)
+	s.registerBackendC(mux)
 
 	root := http.NewServeMux()
 	root.Handle("/api/", http.StripPrefix("/api", mux))
@@ -329,10 +332,25 @@ func (s *Server) canAccessProject(r *http.Request, u *store.User, p *store.Proje
 
 // canManageProject allows team admins, workspace managers, and project admins.
 func (s *Server) canManageProject(r *http.Request, u *store.User, p *store.Project) bool {
-	if s.Store.IsWorkspaceManager(r.Context(), p.TeamID, u.ID) {
-		return true
+	if team, err := s.Store.TeamByID(r.Context(), p.TeamID); err == nil {
+		if s.Store.IsWorkspaceManager(r.Context(), team.WorkspaceID, u.ID) {
+			return true
+		}
 	}
 	return s.Store.ProjectRole(r.Context(), p.ID, u.ID) == "admin"
+}
+
+// requireProjectManage asserts the caller may change a project's settings,
+// archive it or remove it: a project admin, team manager or workspace manager.
+func (s *Server) requireProjectManage(r *http.Request, p *store.Project) error {
+	u, err := s.requireUser(r)
+	if err != nil {
+		return err
+	}
+	if s.canManageProject(r, u, p) {
+		return nil
+	}
+	return forbidden("Only project admins can change this project")
 }
 
 func (s *Server) team(r *http.Request, id int) (*store.Team, *store.Workspace, error) {

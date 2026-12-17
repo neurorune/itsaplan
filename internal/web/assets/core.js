@@ -1,4 +1,4 @@
-/* It's a Plan (Go port) — core shell, router, auth, helpers. */
+/* itsplan (Go port) — core shell, router, auth, helpers. */
 (function () {
   'use strict';
   const B = window.__BOOT__ || {};
@@ -233,7 +233,7 @@
     $('#root').innerHTML = `
       <div class="auth-wrap">
         <aside class="auth-aside">
-          <div class="auth-brand"><span class="logo">P</span>${esc(B.appName || "It's a Plan")}</div>
+          <div class="auth-brand"><span class="logo">P</span>${esc(B.appName || "itsplan")}</div>
           <div>
             <h2>${setup ? 'Set up your workspace in a minute.' : 'Planning that keeps up with your team.'}</h2>
             <p>${setup ? 'Create the first account and start planning. Everything runs on your own infrastructure.' : 'Issues, cycles, initiatives and AI agents in one calm, fast workspace.'}</p>
@@ -444,7 +444,7 @@
       <button class="search-btn" data-act="cmdk">${IP.ic('search', 'sm')}<span>Search</span><span class="grow"></span><span class="kbd">⌘K</span></button>
       <button class="btn primary" data-act="new-issue">${IP.ic('plus', 'sm')}<span>New issue</span></button>
     ` : `
-      <div class="crumbs"><h1>${esc(B.appName || "It's a Plan")}</h1></div>
+      <div class="crumbs"><h1>${esc(B.appName || "itsplan")}</h1></div>
       <div class="grow"></div>
       <button class="search-btn" data-act="cmdk">${IP.ic('search', 'sm')}<span>Search</span><span class="grow"></span><span class="kbd">⌘K</span></button>
       <button class="btn" data-act="new-issue">${IP.ic('plus', 'sm')}<span>New issue</span></button>

@@ -1,4 +1,4 @@
-/* It's a Plan — Go port UI. Neutral OKLCH surfaces, violet accent, Inter. */
+/* itsplan — Go port UI. Neutral OKLCH surfaces, violet accent, Inter. */
 :root {
   --background: oklch(0.985 0 0);
   --foreground: oklch(0.18 0 0);

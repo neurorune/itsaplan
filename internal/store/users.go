@@ -93,6 +93,7 @@ func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
 		if err != nil {
 			return nil, err
 		}
+		u.Image = AvatarImage(u.ID, u.Image)
 		out = append(out, *u)
 	}
 	return out, rows.Err()
@@ -189,8 +190,14 @@ func (s *Store) ListAPIKeys(ctx context.Context, userID string) ([]APIKey, error
 
 // DeleteAPIKey removes a key owned by userID.
 func (s *Store) DeleteAPIKey(ctx context.Context, id, userID string) error {
-	_, err := s.Pool.Exec(ctx, `DELETE FROM apikey WHERE id=$1 AND user_id=$2`, id, userID)
-	return err
+	res, err := s.Pool.Exec(ctx, `DELETE FROM apikey WHERE id=$1 AND user_id=$2`, id, userID)
+	if err != nil {
+		return err
+	}
+	if res.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // ---------------- verification tokens ----------------

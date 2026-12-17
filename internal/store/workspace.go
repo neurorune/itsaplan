@@ -5,12 +5,12 @@ import (
 	"time"
 )
 
-const wsCols = `id,name,slug,color,team_creation,max_concurrent_runs,sharing_enabled,sharing_teams_only,inherited,created_at`
+const wsCols = `id,name,slug,color,team_creation,max_concurrent_runs,sharing_enabled,sharing_teams_only,join_request_responders,inherited,created_at`
 
 func scanWS(row Scanner) (*Workspace, error) {
 	var w Workspace
 	err := row.Scan(&w.ID, &w.Name, &w.Slug, &w.Color, &w.TeamCreation, &w.MaxConcurrentRuns,
-		&w.SharingEnabled, &w.SharingTeamsOnly, &w.Inherited, &w.CreatedAt)
+		&w.SharingEnabled, &w.SharingTeamsOnly, &w.JoinRequestResponders, &w.Inherited, &w.CreatedAt)
 	return &w, err
 }
 
@@ -119,6 +119,7 @@ func (s *Store) WorkspaceManagers(ctx context.Context, workspaceID int) ([]struc
 		if err != nil {
 			return nil, err
 		}
+		u.Image = AvatarImage(u.ID, u.Image)
 		out = append(out, struct {
 			User
 			ManagerRole string
@@ -249,6 +250,7 @@ func (s *Store) TeamMembers(ctx context.Context, teamID int) ([]struct {
 		if err != nil {
 			return nil, err
 		}
+		u.Image = AvatarImage(u.ID, u.Image)
 		out = append(out, struct {
 			User
 			MemberRole string

@@ -389,3 +389,23 @@ func sliceValues(v any) ([]any, bool) {
 	}
 	return out, true
 }
+
+// parseDBTime parses timestamp strings returned by SQLite expressions
+// (aggregates/COALESCE lose the declared column type).
+func parseDBTime(v string) (time.Time, error) {
+	v = strings.TrimSpace(v)
+	layouts := []string{
+		time.RFC3339Nano,
+		"2006-01-02 15:04:05.999999999-07:00",
+		"2006-01-02 15:04:05.999999999Z07:00",
+		"2006-01-02 15:04:05.999999999 -0700 MST",
+		"2006-01-02 15:04:05",
+		"2006-01-02",
+	}
+	for _, layout := range layouts {
+		if t, err := time.Parse(layout, v); err == nil {
+			return t, nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("parse time %q", v)
+}

@@ -65,15 +65,17 @@ func (a *Authenticator) CreateSession(w http.ResponseWriter, r *http.Request, u 
 	if err != nil {
 		return err
 	}
+	secure := strings.HasPrefix(a.Cfg.FirstOrigin(), "https://")
 	http.SetCookie(w, &http.Cookie{
 		Name:     CookieName,
 		Value:    token,
 		Path:     "/",
+		Domain:   a.Cfg.CookieDomain,
 		Expires:  time.Now().Add(a.Cfg.SessionTTL),
 		MaxAge:   int(a.Cfg.SessionTTL.Seconds()),
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   strings.HasPrefix(a.Cfg.AppURL, "https://"),
+		Secure:   secure,
 	})
 	return nil
 }
@@ -85,7 +87,17 @@ func (a *Authenticator) Logout(w http.ResponseWriter, r *http.Request) {
 			a.Store.DeleteSession(r.Context(), sess.ID)
 		}
 	}
-	http.SetCookie(w, &http.Cookie{Name: CookieName, Value: "", Path: "/", MaxAge: -1, HttpOnly: true})
+	http.SetCookie(w, &http.Cookie{
+		Name:     CookieName,
+		Value:    "",
+		Path:     "/",
+		Domain:   a.Cfg.CookieDomain,
+		MaxAge:   -1,
+		Expires:  time.Unix(1, 0),
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   strings.HasPrefix(a.Cfg.FirstOrigin(), "https://"),
+	})
 }
 
 // CurrentUser resolves the user from the session cookie, a bearer API key or
@@ -104,9 +116,6 @@ func (a *Authenticator) CurrentUser(r *http.Request) (*store.User, *store.Sessio
 	}
 	if key == "" {
 		key = r.Header.Get("X-API-Key")
-	}
-	if key == "" {
-		key = r.URL.Query().Get("api_key")
 	}
 	if key != "" {
 		if u, err := a.Store.UserByAPIKeyHash(ctx, security.HashToken(key)); err == nil {
@@ -190,33 +199,86 @@ func writeJSONBody(w http.ResponseWriter, v any) {
 }
 
 // CheckOrigin rejects cross-site mutations. SameSite=Lax already blocks most
-// CSRF; this closes the gaps for API-key and fetch callers.
+// CSRF; this closes the gaps for API-key and fetch callers. APP_URL may list
+// multiple comma-separated trusted origins, matching upstream.
 func CheckOrigin(r *http.Request, appURL string) bool {
 	switch r.Method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
 		return true
 	}
-	origin := r.Header.Get("Origin")
-	if origin == "" {
-		// Non-browser clients (curl, runners) do not send Origin.
-		return true
+	// Fetch metadata is set by browsers and cannot be forged by a page.
+	switch strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))) {
+	case "cross-site":
+		return false
 	}
-	allowed, err := url.Parse(appURL)
-	if err != nil {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		// Some browsers omit Origin on GET/HEAD; for writes check Referer
+		// when it is present, but still allow non-browser clients (curl,
+		// runners) that send neither.
+		if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
+			u, err := url.Parse(ref)
+			if err != nil {
+				return false
+			}
+			origin = u.Scheme + "://" + u.Host
+		} else {
+			return true
+		}
+	}
+	if strings.EqualFold(origin, "null") {
 		return false
 	}
 	u, err := url.Parse(origin)
-	if err != nil {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return false
 	}
-	if strings.EqualFold(u.Host, allowed.Host) {
-		return true
+	for _, part := range strings.Split(appURL, ",") {
+		allowed, err := url.Parse(strings.TrimRight(strings.TrimSpace(part), "/"))
+		if err != nil || allowed.Host == "" {
+			continue
+		}
+		if strings.EqualFold(u.Host, allowed.Host) {
+			return true
+		}
 	}
 	// Also allow the request's own host (covers custom domains and proxies).
 	if strings.EqualFold(u.Host, r.Host) {
 		return true
 	}
 	return false
+}
+
+// ClientIP resolves the caller address, honouring CLIENT_IP_HEADER and
+// TRUSTED_PROXIES when configured behind a reverse proxy.
+func ClientIP(r *http.Request, trustedProxies []string, header string) string {
+	remote, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		remote = r.RemoteAddr
+	}
+	trusted := len(trustedProxies) == 0
+	if !trusted {
+		for _, p := range trustedProxies {
+			if strings.TrimSpace(p) == remote {
+				trusted = true
+				break
+			}
+		}
+	}
+	if !trusted {
+		return remote
+	}
+	if header != "" {
+		if v := strings.TrimSpace(strings.Split(r.Header.Get(header), ",")[0]); v != "" {
+			return v
+		}
+	}
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		if v := strings.TrimSpace(strings.Split(xff, ",")[0]); v != "" {
+			return v
+		}
+	}
+	return remote
 }
 
 // ---------------- login throttling ----------------
@@ -235,24 +297,42 @@ var (
 func AllowLogin(key string) bool {
 	attemptMu.Lock()
 	defer attemptMu.Unlock()
+	now := time.Now()
 	a, ok := attempts[key]
 	if !ok {
 		return true
 	}
-	if time.Now().After(a.until) {
+	if now.After(a.until) {
 		delete(attempts, key)
 		return true
 	}
 	return a.count < 10
 }
 
-// RecordFailure increments the throttle counter.
+// RecordFailure increments the throttle counter. The in-memory map is pruned
+// and capped so a distributed guessing attack cannot exhaust memory.
 func RecordFailure(key string) {
 	attemptMu.Lock()
 	defer attemptMu.Unlock()
+	now := time.Now()
+	if len(attempts) > 5000 {
+		for k, v := range attempts {
+			if now.After(v.until) {
+				delete(attempts, k)
+			}
+		}
+		if len(attempts) > 20000 {
+			for k := range attempts {
+				delete(attempts, k)
+				if len(attempts) <= 10000 {
+					break
+				}
+			}
+		}
+	}
 	a := attempts[key]
 	a.count++
-	a.until = time.Now().Add(15 * time.Minute)
+	a.until = now.Add(15 * time.Minute)
 	attempts[key] = a
 }
 
