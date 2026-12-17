@@ -3,6 +3,7 @@ package bot
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -22,12 +23,35 @@ type Bot struct {
 	tg  *telegram.Client
 }
 
-// New builds a bot. It returns nil when no token is configured.
+// New builds a bot. The token may also come from god:telegram-settings, so a
+// nil client here is resolved again in Run.
 func New(cfg *config.Config, st *store.Store, log *slog.Logger) *Bot {
-	if strings.TrimSpace(cfg.TelegramToken) == "" {
-		return nil
+	b := &Bot{cfg: cfg, st: st, log: log}
+	if tok := strings.TrimSpace(cfg.TelegramToken); tok != "" {
+		b.tg = telegram.New(tok)
 	}
-	return &Bot{cfg: cfg, st: st, log: log, tg: telegram.New(cfg.TelegramToken)}
+	return b
+}
+
+// resolveToken prefers the environment and falls back to the admin setting.
+func resolveToken(ctx context.Context, st *store.Store, cfg *config.Config) string {
+	if tok := strings.TrimSpace(cfg.TelegramToken); tok != "" {
+		return tok
+	}
+	raw, err := st.Setting(ctx, "god:telegram-settings")
+	if err != nil || raw == nil {
+		return ""
+	}
+	var m map[string]any
+	if json.Unmarshal(raw, &m) != nil {
+		return ""
+	}
+	for _, k := range []string{"botToken", "token", "telegramBotToken"} {
+		if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }
 
 // Run polls until the context is canceled.
@@ -35,8 +59,18 @@ func (b *Bot) Run(ctx context.Context) {
 	if b == nil {
 		return
 	}
+	if b.tg == nil {
+		if tok := resolveToken(ctx, b.st, b.cfg); tok != "" {
+			b.tg = telegram.New(tok)
+		}
+	}
+	if b.tg == nil {
+		b.log.Warn("telegram bot disabled: no bot token configured")
+		return
+	}
+	b.registerCommands(ctx)
 	b.log.Info("telegram bot polling")
-	var offset int64
+	offset := b.st.TelegramBotOffset(ctx)
 	backoff := time.Second
 	for {
 		select {
@@ -69,6 +103,26 @@ func (b *Bot) Run(ctx context.Context) {
 				b.handle(ctx, u)
 			}
 		}
+		if len(updates) > 0 {
+			if err := b.st.SetTelegramBotOffset(ctx, offset); err != nil {
+				b.log.Warn("save telegram offset", "err", err)
+			}
+		}
+	}
+}
+
+func (b *Bot) registerCommands(ctx context.Context) {
+	commands := []telegram.BotCommand{
+		{Command: "issues", Description: "Your open assigned issues"},
+		{Command: "issue", Description: "Details for one issue: /issue KEY-12"},
+		{Command: "search", Description: "Search issues: /search login bug"},
+		{Command: "unlink", Description: "Disconnect this Telegram chat"},
+		{Command: "help", Description: "Show the command list"},
+	}
+	callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := b.tg.SetMyCommands(callCtx, commands); err != nil {
+		b.log.Debug("telegram setMyCommands", "err", err)
 	}
 }
 
@@ -101,9 +155,9 @@ func (b *Bot) handle(ctx context.Context, u telegram.Update) {
 			b.reply(ctx, chatID, fmt.Sprintf("Connected, %s. You will get notifications here. Try /issues or /help.", name))
 			return
 		}
-		b.reply(ctx, chatID, "Hi! This is the "+b.cfg.AppName+" bot.\n\nConnect your account from Settings → Notifications, then open the link it gives you.\n\nCommands: /issues, /issue KEY-1, /help")
+		b.reply(ctx, chatID, "Hi! This is the "+b.cfg.AppName+" bot.\n\nConnect your account from Settings → Notifications, then open the link it gives you.\n\nCommands: /issues, /issue KEY-1, /search, /unlink, /help")
 	case "/help":
-		b.reply(ctx, chatID, b.cfg.AppName+" bot\n\n/issues — your open issues\n/issue KEY-12 — details for one issue\n/help — this message")
+		b.reply(ctx, chatID, b.cfg.AppName+" bot\n\n/issues — your open issues\n/issue KEY-12 — details for one issue\n/search <text> — search issues you can see\n/unlink — disconnect this chat\n/help — this message")
 	case "/issues":
 		b.listIssues(ctx, chatID)
 	case "/issue":
@@ -112,6 +166,24 @@ func (b *Bot) handle(ctx context.Context, u telegram.Update) {
 			return
 		}
 		b.showIssue(ctx, chatID, fields[1])
+	case "/search":
+		query := strings.TrimSpace(strings.TrimPrefix(text, fields[0]))
+		if query == "" {
+			b.reply(ctx, chatID, "Usage: /search <text>")
+			return
+		}
+		b.searchIssues(ctx, chatID, query)
+	case "/unlink":
+		user, err := b.st.UserByTelegramChat(ctx, chatID)
+		if err != nil {
+			b.reply(ctx, chatID, "This chat is not connected to an account.")
+			return
+		}
+		if err := b.st.UnlinkTelegram(ctx, user.ID); err != nil {
+			b.reply(ctx, chatID, "Could not disconnect right now. Try again later.")
+			return
+		}
+		b.reply(ctx, chatID, "Disconnected. You will no longer get notifications here.")
 	default:
 		b.reply(ctx, chatID, "Unknown command. Try /help.")
 	}
@@ -160,6 +232,35 @@ func (b *Bot) listIssues(ctx context.Context, chatID int64) {
 		lines = lines[:20]
 	}
 	b.reply(ctx, chatID, "Your open issues:\n\n"+strings.Join(lines, "\n"))
+}
+
+func (b *Bot) searchIssues(ctx context.Context, chatID int64, query string) {
+	user, err := b.st.UserByTelegramChat(ctx, chatID)
+	if err != nil {
+		b.reply(ctx, chatID, "Connect your account first: Settings → Notifications → Telegram.")
+		return
+	}
+	var lines []string
+	for _, p := range b.projectsFor(ctx, user) {
+		issues, err := b.st.ListIssues(ctx, store.IssueFilter{ProjectID: p.ID, Search: query, Limit: 5, Order: "updated"})
+		if err != nil {
+			continue
+		}
+		for _, x := range issues {
+			lines = append(lines, fmt.Sprintf("• %s %s (%s)", x.Key, x.Title, x.ColumnName))
+			if len(lines) >= 12 {
+				break
+			}
+		}
+		if len(lines) >= 12 {
+			break
+		}
+	}
+	if len(lines) == 0 {
+		b.reply(ctx, chatID, "No issues matched \""+query+"\".")
+		return
+	}
+	b.reply(ctx, chatID, "Search results for \""+query+"\":\n\n"+strings.Join(lines, "\n"))
 }
 
 func (b *Bot) showIssue(ctx context.Context, chatID int64, ref string) {

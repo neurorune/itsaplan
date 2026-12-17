@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -93,6 +94,11 @@ func (s *Server) registerIssues(mux *http.ServeMux) {
 
 // resolveIssue loads an issue and asserts project access.
 func (s *Server) resolveIssue(r *http.Request) (*store.IssueWithMeta, *store.Project, error) {
+	// Upstream answers an anonymous caller with 401 before looking the issue up,
+	// so an unauthenticated request cannot learn whether an id exists.
+	if _, err := s.requireUser(r); err != nil {
+		return nil, nil, err
+	}
 	id, err := pathInt(r, "issueId")
 	if err != nil {
 		return nil, nil, badRequest("Invalid issue id")
@@ -106,6 +112,36 @@ func (s *Server) resolveIssue(r *http.Request) (*store.IssueWithMeta, *store.Pro
 		return nil, nil, notFound("Issue not found")
 	}
 	return x, p, nil
+}
+
+// requireIssueAccess asserts the caller may read the project owning an issue.
+func (s *Server) requireIssueAccess(r *http.Request, issueID int) error {
+	x, err := s.Store.IssueByID(r.Context(), issueID)
+	if err != nil {
+		return notFound("Issue not found")
+	}
+	if _, _, _, err := s.projectByID(r, x.ProjectID); err != nil {
+		return err
+	}
+	return nil
+}
+
+// checklistForRequest asserts access to the issue owning a checklist.
+func (s *Server) checklistForRequest(r *http.Request, checklistID int) error {
+	issueID, err := s.Store.ChecklistIssueID(r.Context(), checklistID)
+	if err != nil {
+		return notFound("Checklist not found")
+	}
+	return s.requireIssueAccess(r, issueID)
+}
+
+// checklistItemForRequest asserts access to the issue owning a checklist item.
+func (s *Server) checklistItemForRequest(r *http.Request, itemID int) error {
+	issueID, err := s.Store.ChecklistItemIssueID(r.Context(), itemID)
+	if err != nil {
+		return notFound("Checklist item not found")
+	}
+	return s.requireIssueAccess(r, issueID)
 }
 
 func (s *Server) projectByID(r *http.Request, projectID int) (*store.Project, *store.Team, *store.Workspace, error) {
@@ -202,7 +238,11 @@ func (s *Server) listProjectIssues(w http.ResponseWriter, r *http.Request) error
 	if err != nil {
 		return err
 	}
-	return s.ok(w, issues)
+	out := make([]map[string]any, 0, len(issues))
+	for i := range issues {
+		out = append(out, webIssueBase(r.Context(), s, &issues[i]))
+	}
+	return s.ok(w, out)
 }
 
 func (s *Server) getProjectIssue(w http.ResponseWriter, r *http.Request) error {
@@ -218,7 +258,7 @@ func (s *Server) getProjectIssue(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return notFound("Issue not found")
 	}
-	return s.ok(w, x)
+	return s.ok(w, s.webIssueDetail(r.Context(), x))
 }
 
 func (s *Server) boardIssues(w http.ResponseWriter, r *http.Request) error {
@@ -226,17 +266,43 @@ func (s *Server) boardIssues(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	cols, _ := s.Store.Columns(r.Context(), p.ID)
 	f := issueFilterFromQuery(r, p)
+	f.Limit = 500
 	issues, err := s.Store.ListIssues(r.Context(), f)
 	if err != nil {
 		return err
 	}
-	byColumn := map[int][]store.IssueWithMeta{}
-	for _, x := range issues {
-		byColumn[x.ColumnID] = append(byColumn[x.ColumnID], x)
+	out := make([]map[string]any, 0, len(issues))
+	for i := range issues {
+		x := &issues[i]
+		m := webIssueBase(r.Context(), s, x)
+		links, _ := s.Store.IssueLinksRich(r.Context(), x.ID)
+		refs := []map[string]any{}
+		for _, l := range links {
+			issueID, _ := l["issueId"].(int)
+			kind, _ := l["kind"].(string)
+			rel := kind
+			if dir, _ := l["direction"].(string); dir == "inward" {
+				switch kind {
+				case "blocks":
+					rel = "blocked_by"
+				case "duplicates":
+					rel = "duplicated_by"
+				}
+			}
+			refs = append(refs, map[string]any{"id": l["id"], "relation": rel, "issueId": issueID})
+		}
+		m["links"] = refs
+		m["subtaskCount"] = x.SubtaskCount
+		checklists, _ := s.Store.Checklists(r.Context(), x.ID)
+		if checklists == nil {
+			checklists = []store.Checklist{}
+		}
+		m["checklists"] = checklists
+		delete(m, "description")
+		out = append(out, m)
 	}
-	return s.ok(w, map[string]any{"columns": cols, "issues": byColumn})
+	return s.ok(w, map[string]any{"issues": out})
 }
 
 func (s *Server) archivedIssues(w http.ResponseWriter, r *http.Request) error {
@@ -258,27 +324,131 @@ func (s *Server) subtreeIssues(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	ids := r.URL.Query()["id"]
-	var out []store.IssueWithMeta
-	for _, raw := range ids {
-		id, err := strconv.Atoi(raw)
-		if err != nil {
-			continue
+	// The web app sends ?ids=1,2; older callers sent repeated ?id=.
+	ids := []int{}
+	for _, raw := range append(r.URL.Query()["ids"], r.URL.Query()["id"]...) {
+		for _, part := range strings.Split(raw, ",") {
+			if id, err := strconv.Atoi(strings.TrimSpace(part)); err == nil {
+				ids = append(ids, id)
+			}
 		}
+	}
+	out := []map[string]any{}
+	for _, id := range ids {
 		children, err := s.Store.Subtasks(r.Context(), id)
 		if err != nil {
 			continue
 		}
 		for _, c := range children {
 			if c.ProjectID == p.ID {
-				out = append(out, c)
+				out = append(out, webIssueRef(&c))
 			}
 		}
 	}
-	if out == nil {
-		out = []store.IssueWithMeta{}
-	}
 	return s.ok(w, out)
+}
+
+func issueSnippet(x *store.IssueWithMeta, q string) any {
+	q = strings.TrimSpace(q)
+	if q == "" {
+		return nil
+	}
+	if strings.Contains(strings.ToLower(x.Title), strings.ToLower(q)) {
+		return nil
+	}
+	desc := x.Description
+	idx := strings.Index(strings.ToLower(desc), strings.ToLower(q))
+	if idx < 0 {
+		words := strings.Fields(strings.ToLower(q))
+		if len(words) > 0 {
+			idx = strings.Index(strings.ToLower(desc), words[0])
+		}
+	}
+	if idx < 0 {
+		return nil
+	}
+	start := idx - 60
+	if start < 0 {
+		start = 0
+	}
+	end := idx + len(q) + 100
+	if end > len(desc) {
+		end = len(desc)
+	}
+	snip := desc[start:end]
+	if start > 0 {
+		snip = "…" + snip
+	}
+	if end < len(desc) {
+		snip += "…"
+	}
+	return snip
+}
+
+func (s *Server) issueSearchHit(r *http.Request, x *store.IssueWithMeta, q string, cross bool) map[string]any {
+	colName := x.ColumnName
+	colState := x.StateType
+	colColor := "#888888"
+	if c, err := s.Store.ColumnByID(r.Context(), x.ColumnID); err == nil {
+		colName = c.Name
+		colState = c.StateType
+		colColor = c.Color
+	}
+	var assignee any
+	if x.AssigneeUserID != nil {
+		name := ""
+		if x.AssigneeName != nil {
+			name = *x.AssigneeName
+		}
+		var image any
+		if u, err := s.Store.UserByID(r.Context(), *x.AssigneeUserID); err == nil {
+			if norm := store.AvatarImage(u.ID, u.Image); norm != nil {
+				image = *norm
+			}
+		}
+		assignee = map[string]any{"name": name, "image": image}
+	}
+	var parent any
+	if x.ParentID != nil {
+		if par, perr := s.Store.IssueByID(r.Context(), *x.ParentID); perr == nil && par != nil {
+			parent = map[string]any{"id": par.ID, "identifier": par.Key, "title": par.Title}
+		}
+	}
+	labels := x.LabelIDs
+	if labels == nil {
+		labels = []int{}
+	}
+	identifier := x.Key
+	if identifier == "" {
+		identifier = fmt.Sprintf("%s-%d", x.ProjectKey, x.SequenceNumber)
+	}
+	hit := map[string]any{
+		"id": x.ID, "sequenceNumber": x.SequenceNumber, "identifier": identifier, "title": x.Title,
+		"columnId": x.ColumnID, "column": map[string]any{"name": colName, "stateType": colState, "color": colColor},
+		"position": x.Position, "typeId": x.TypeID, "initiativeId": x.InitiativeID, "cycleId": x.CycleID,
+		"parentId": x.ParentID, "parent": parent, "assigneeUserId": x.AssigneeUserID, "assignee": assignee,
+		"delegateUserId": x.DelegateUserID, "priority": x.Priority, "dueDate": x.DueDate,
+		"estimatePoints": x.EstimatePoints, "estimateMinutes": x.EstimateMinutes, "loggedMinutes": 0,
+		"labelIds": labels, "archived": x.ArchivedAt != nil, "createdAt": x.CreatedAt, "updatedAt": x.UpdatedAt,
+		"statusSince": x.UpdatedAt, "completedAt": nil, "source": nil, "snippet": issueSnippet(x, q),
+	}
+	if cross {
+		hit["projectId"] = x.ProjectID
+		hit["projectKey"] = x.ProjectKey
+		hit["projectName"] = x.ProjectName
+		hit["projectRef"] = x.ProjectKey
+		if p, err := s.Store.ProjectByID(r.Context(), x.ProjectID); err == nil {
+			if t, err := s.Store.TeamByID(r.Context(), p.TeamID); err == nil {
+				teamRef := t.Slug
+				if teamRef == "" {
+					teamRef = strconv.Itoa(t.ID)
+				}
+				hit["projectRef"] = teamRef + "." + p.Key
+				hit["teamName"] = t.Name
+			}
+		}
+	}
+	return hit
 }
 
 func (s *Server) searchProjectIssues(w http.ResponseWriter, r *http.Request) error {
@@ -286,11 +456,16 @@ func (s *Server) searchProjectIssues(w http.ResponseWriter, r *http.Request) err
 	if err != nil {
 		return err
 	}
-	res, err := s.Store.SearchIssues(r.Context(), []int{p.ID}, r.URL.Query().Get("q"), queryInt(r, "limit", 25))
+	q := r.URL.Query().Get("q")
+	res, err := s.Store.SearchIssues(r.Context(), []int{p.ID}, q, queryInt(r, "limit", 50))
 	if err != nil {
 		return err
 	}
-	return s.ok(w, res)
+	out := make([]map[string]any, 0, len(res))
+	for i := range res {
+		out = append(out, s.issueSearchHit(r, &res[i], q, false))
+	}
+	return s.ok(w, out)
 }
 
 func (s *Server) listAllIssues(w http.ResponseWriter, r *http.Request) error {
@@ -306,9 +481,6 @@ func (s *Server) listAllIssues(w http.ResponseWriter, r *http.Request) error {
 	all := []store.IssueWithMeta{}
 	for _, p := range projects {
 		f := issueFilterFromQuery(r, &p)
-		if f.FavoritesOf == "" && !queryBool(r, "all") {
-			f.AssigneeID = &u.ID
-		}
 		issues, err := s.Store.ListIssues(r.Context(), f)
 		if err != nil {
 			continue
@@ -319,7 +491,12 @@ func (s *Server) listAllIssues(w http.ResponseWriter, r *http.Request) error {
 	if len(all) > queryInt(r, "limit", 100) {
 		all = all[:queryInt(r, "limit", 100)]
 	}
-	return s.ok(w, all)
+	q := r.URL.Query().Get("q")
+	out := make([]map[string]any, 0, len(all))
+	for i := range all {
+		out = append(out, s.issueSearchHit(r, &all[i], q, true))
+	}
+	return s.ok(w, out)
 }
 
 func (s *Server) searchAllIssues(w http.ResponseWriter, r *http.Request) error {
@@ -331,16 +508,31 @@ func (s *Server) searchAllIssues(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	limit := queryInt(r, "limit", 20)
+	perProject := queryInt(r, "perProjectLimit", 5)
+	exclude := queryInt(r, "excludeProjectId", 0)
 	projects, _ := s.Store.ProjectsForUser(r.Context(), ws.ID, u.ID, s.Store.IsWorkspaceManager(r.Context(), ws.ID, u.ID))
-	ids := make([]int, 0, len(projects))
+	q := r.URL.Query().Get("q")
+	out := []map[string]any{}
 	for _, p := range projects {
-		ids = append(ids, p.ID)
+		if exclude > 0 && p.ID == exclude {
+			continue
+		}
+		res, serr := s.Store.SearchIssues(r.Context(), []int{p.ID}, q, perProject)
+		if serr != nil {
+			continue
+		}
+		for i := range res {
+			out = append(out, s.issueSearchHit(r, &res[i], q, true))
+			if len(out) >= limit {
+				break
+			}
+		}
+		if len(out) >= limit {
+			break
+		}
 	}
-	res, err := s.Store.SearchIssues(r.Context(), ids, r.URL.Query().Get("q"), queryInt(r, "limit", 25))
-	if err != nil {
-		return err
-	}
-	return s.ok(w, res)
+	return s.ok(w, out)
 }
 
 func (s *Server) listFavoriteIssues(w http.ResponseWriter, r *http.Request) error {
@@ -455,14 +647,17 @@ func (s *Server) createIssue(w http.ResponseWriter, r *http.Request) error {
 		_ = s.Store.SetIssueLabels(r.Context(), x.ID, in.LabelIDs)
 	}
 	_ = s.Store.WatchIssue(r.Context(), x.ID, u.ID)
-	s.Store.LogActivity(r.Context(), &x.ID, u, "issue.created", map[string]any{"title": x.Title})
+	s.logIssueActivity(r.Context(), x.ID, u, "created", map[string]any{
+		"title":       activityTextSide(x.Title),
+		"description": activityTextSide(x.Description),
+	})
 	full, err := s.Store.IssueByID(r.Context(), x.ID)
 	if err != nil {
 		return err
 	}
 	s.dispatch(r, p, full, "issue.created", u, nil)
 	s.triggerAgents(r, p, full, team, u, "issue.created")
-	return s.created(w, full)
+	return s.created(w, webIssueBase(r.Context(), s, full))
 }
 
 func (s *Server) updateIssue(w http.ResponseWriter, r *http.Request) error {
@@ -477,6 +672,7 @@ func (s *Server) updateIssue(w http.ResponseWriter, r *http.Request) error {
 	}
 	var labelIDs []int
 	if v, ok := raw["labelIds"]; ok {
+		labelIDs = []int{}
 		if arr, ok := v.([]any); ok {
 			for _, n := range arr {
 				if f, ok := n.(float64); ok {
@@ -486,29 +682,10 @@ func (s *Server) updateIssue(w http.ResponseWriter, r *http.Request) error {
 		}
 		delete(raw, "labelIds")
 	}
-	patch := store.IssuePatch{}
-	changes := map[string]any{}
-	for k, v := range raw {
-		switch k {
-		case "startDate", "dueDate":
-			if sv, ok := v.(string); ok {
-				patch[k] = parseTimePtr(&sv)
-				changes[k] = sv
-			} else {
-				patch[k] = nil
-				changes[k] = nil
-			}
-		case "title":
-			if sv, ok := v.(string); ok && strings.TrimSpace(sv) == "" {
-				return badRequest("An issue needs a title")
-			}
-			patch[k] = v
-			changes[k] = v
-		default:
-			patch[k] = v
-			changes[k] = v
-		}
+	if t, ok := raw["title"].(string); ok && strings.TrimSpace(t) == "" {
+		return badRequest("An issue needs a title")
 	}
+	patch, changes := normalizeIssuePatch(raw)
 	if _, err := s.Store.UpdateIssue(r.Context(), x.ID, patch); err != nil {
 		return err
 	}
@@ -517,20 +694,15 @@ func (s *Server) updateIssue(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 	}
-	if cid, ok := patch["column_id"]; ok {
-		if f, ok := cid.(float64); ok {
-			_ = s.Store.SetIssueColumn(r.Context(), x.ID, int(f), x.Position)
-		}
-	}
 	full, err := s.Store.IssueByID(r.Context(), x.ID)
 	if err != nil {
 		return err
 	}
-	if len(changes) > 0 {
-		s.Store.LogActivity(r.Context(), &x.ID, u, "issue.updated", map[string]any{"fields": changes})
+	if len(changes) > 0 || labelIDs != nil {
+		s.logIssueUpdate(r.Context(), p, x, full, patch, labelIDs, u)
 	}
 	s.dispatch(r, p, full, "issue.updated", u, map[string]any{"changes": changes})
-	if v, ok := raw["assignee_user_id"]; ok && v != nil {
+	if v, ok := patch["assignee_user_id"]; ok && v != nil {
 		if sv, ok := v.(string); ok && sv != u.ID {
 			s.notifyMention(r, p, full, sv, u)
 		}
@@ -538,39 +710,86 @@ func (s *Server) updateIssue(w http.ResponseWriter, r *http.Request) error {
 	if body, _ := raw["description"].(string); body != "" {
 		s.notifyMentions(r, p, full, body, u)
 	}
-	return s.ok(w, full)
+	return s.ok(w, webIssueBase(r.Context(), s, full))
 }
 
 func (s *Server) deleteIssue(w http.ResponseWriter, r *http.Request) error {
-	x, _, err := s.resolveIssue(r)
+	x, p, err := s.resolveIssue(r)
 	if err != nil {
 		return err
 	}
 	u, _ := s.requireUser(r)
+	d, err := parseSubtaskDisposition(r.URL.Query().Get("subtasks"), queryIntPtr(r, "newParentId"))
+	if err != nil {
+		return err
+	}
+	parents, err := s.validateSubtaskDisposition(r.Context(), p.ID, []int{x.ID}, d)
+	if err != nil {
+		return err
+	}
+	keys, err := s.disposeSubtasks(r.Context(), p.ID, parents, "delete", d, u)
+	if err != nil {
+		return err
+	}
+	own, _ := s.Store.AttachmentStorageKeys(r.Context(), x.ID, false)
 	if err := s.Store.DeleteIssue(r.Context(), x.ID); err != nil {
 		return err
+	}
+	for _, key := range append(keys, own...) {
+		_ = s.Storage.Delete(key)
 	}
 	return s.ok(w, map[string]any{"ok": true, "actor": u.ID})
 }
 
 func (s *Server) archiveIssue(w http.ResponseWriter, r *http.Request) error {
-	x, _, err := s.resolveIssue(r)
+	x, p, err := s.resolveIssue(r)
 	if err != nil {
+		return err
+	}
+	u, _ := s.requireUser(r)
+	var in struct {
+		Subtasks    string `json:"subtasks"`
+		NewParentID *int   `json:"newParentId"`
+	}
+	if err := decodeOptionalJSON(r, &in); err != nil {
+		return err
+	}
+	d, err := parseSubtaskDisposition(in.Subtasks, in.NewParentID)
+	if err != nil {
+		return err
+	}
+	parents, err := s.validateSubtaskDisposition(r.Context(), p.ID, []int{x.ID}, d)
+	if err != nil {
+		return err
+	}
+	if _, err := s.disposeSubtasks(r.Context(), p.ID, parents, "archive", d, u); err != nil {
 		return err
 	}
 	if err := s.Store.ArchiveIssue(r.Context(), x.ID, true); err != nil {
 		return err
 	}
+	s.logIssueActivity(r.Context(), x.ID, u, "archived", map[string]any{})
+	if full, err := s.Store.IssueByID(r.Context(), x.ID); err == nil {
+		return s.ok(w, webIssueBase(r.Context(), s, full))
+	}
 	return s.ok(w, map[string]any{"ok": true})
 }
 
 func (s *Server) restoreIssue(w http.ResponseWriter, r *http.Request) error {
-	x, _, err := s.resolveIssue(r)
+	x, p, err := s.resolveIssue(r)
 	if err != nil {
 		return err
 	}
+	u, _ := s.requireUser(r)
 	if err := s.Store.ArchiveIssue(r.Context(), x.ID, false); err != nil {
 		return err
+	}
+	// A restore is the reverse of the cascading archive: bring the archived
+	// subtasks back too.
+	_ = s.Store.CascadeArchiveSubtree(r.Context(), p.ID, x.ID, false)
+	s.logIssueActivity(r.Context(), x.ID, u, "restored", map[string]any{})
+	if full, err := s.Store.IssueByID(r.Context(), x.ID); err == nil {
+		return s.ok(w, webIssueBase(r.Context(), s, full))
 	}
 	return s.ok(w, map[string]any{"ok": true})
 }
@@ -638,10 +857,10 @@ func (s *Server) setIssueField(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeJSON(r, &in); err != nil {
 		return err
 	}
-	if err := s.Store.SetIssueFieldValue(r.Context(), x.ID, fieldID, in); err != nil {
+	if err := s.Store.SetIssueFieldValueTyped(r.Context(), x.ID, fieldID, in); err != nil {
 		return err
 	}
-	values, err := s.Store.IssueFieldValues(r.Context(), x.ID)
+	values, err := s.Store.IssueFieldsFull(r.Context(), x.ID)
 	if err != nil {
 		return err
 	}
@@ -653,11 +872,23 @@ func (s *Server) listIssueLinks(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	links, err := s.Store.IssueLinks(r.Context(), x.ID)
-	if err != nil {
-		return err
+	return s.ok(w, s.issueLinkList(r.Context(), x.ID))
+}
+
+// issueLinkList returns an issue's relations in the upstream IssueLink shape
+// {id, kind, direction, issue}.
+func (s *Server) issueLinkList(ctx context.Context, issueID int) []map[string]any {
+	links, err := s.Store.IssueLinksRich(ctx, issueID)
+	if err != nil || links == nil {
+		return []map[string]any{}
 	}
-	return s.ok(w, links)
+	out := make([]map[string]any, 0, len(links))
+	for _, l := range links {
+		out = append(out, map[string]any{
+			"id": l["id"], "kind": l["kind"], "direction": l["direction"], "issue": l["issue"],
+		})
+	}
+	return out
 }
 
 func (s *Server) linkIssue(w http.ResponseWriter, r *http.Request) error {
@@ -666,14 +897,18 @@ func (s *Server) linkIssue(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	var in struct {
-		TargetID  int    `json:"targetId"`
-		TargetKey string `json:"targetKey"`
-		Kind      string `json:"kind"`
+		TargetIssueID int    `json:"targetIssueId"`
+		TargetID      int    `json:"targetId"`
+		TargetKey     string `json:"targetKey"`
+		Kind          string `json:"kind"`
 	}
 	if err := decodeJSON(r, &in); err != nil {
 		return err
 	}
-	target := in.TargetID
+	target := in.TargetIssueID
+	if target == 0 {
+		target = in.TargetID
+	}
 	if target == 0 && in.TargetKey != "" {
 		parts := strings.SplitN(in.TargetKey, "-", 2)
 		if len(parts) == 2 {
@@ -688,13 +923,33 @@ func (s *Server) linkIssue(w http.ResponseWriter, r *http.Request) error {
 	if target == 0 {
 		return badRequest("Choose an issue to link")
 	}
-	if in.Kind == "" {
-		in.Kind = "relates"
+	if target == x.ID {
+		return badRequest("An issue cannot link to itself")
 	}
-	if err := s.Store.LinkIssues(r.Context(), x.ID, target, in.Kind); err != nil {
+	kind := in.Kind
+	if kind == "" {
+		kind = "relates"
+	}
+	otherID := target
+	source := x.ID
+	// The inverse readings are stored as the canonical kind with the ends swapped.
+	switch kind {
+	case "blocked_by":
+		kind, source, target = "blocks", target, source
+	case "duplicated_by":
+		kind, source, target = "duplicates", target, source
+	}
+	if err := s.Store.LinkIssues(r.Context(), source, target, kind); err != nil {
 		return err
 	}
-	links, _ := s.Store.IssueLinks(r.Context(), x.ID)
+	links := s.issueLinkList(r.Context(), x.ID)
+	for _, l := range links {
+		if issue, ok := l["issue"].(map[string]any); ok {
+			if id, _ := issue["id"].(int); id == otherID {
+				return s.ok(w, l)
+			}
+		}
+	}
 	return s.ok(w, links)
 }
 
@@ -747,13 +1002,24 @@ func (s *Server) removeFavorite(w http.ResponseWriter, r *http.Request) error {
 	return s.ok(w, map[string]any{"ok": s.Store.UnfavoriteIssue(r.Context(), x.ID, u.ID) == nil})
 }
 
+func (s *Server) watcherList(w http.ResponseWriter, r *http.Request, issueID int) error {
+	watchers, err := s.Store.WatchersMap(r.Context(), issueID)
+	if err != nil {
+		return err
+	}
+	return s.ok(w, watchers)
+}
+
 func (s *Server) watchIssue(w http.ResponseWriter, r *http.Request) error {
 	x, _, err := s.resolveIssue(r)
 	if err != nil {
 		return err
 	}
 	u, _ := s.requireUser(r)
-	return s.ok(w, map[string]any{"ok": s.Store.WatchIssue(r.Context(), x.ID, u.ID) == nil})
+	if err := s.Store.WatchIssue(r.Context(), x.ID, u.ID); err != nil {
+		return err
+	}
+	return s.watcherList(w, r, x.ID)
 }
 
 func (s *Server) unwatchIssue(w http.ResponseWriter, r *http.Request) error {
@@ -762,7 +1028,10 @@ func (s *Server) unwatchIssue(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	u, _ := s.requireUser(r)
-	return s.ok(w, map[string]any{"ok": s.Store.UnwatchIssue(r.Context(), x.ID, u.ID) == nil})
+	if err := s.Store.UnwatchIssue(r.Context(), x.ID, u.ID); err != nil {
+		return err
+	}
+	return s.watcherList(w, r, x.ID)
 }
 
 func (s *Server) addWatcher(w http.ResponseWriter, r *http.Request) error {
@@ -770,7 +1039,10 @@ func (s *Server) addWatcher(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	return s.ok(w, map[string]any{"ok": s.Store.WatchIssue(r.Context(), x.ID, r.PathValue("userId")) == nil})
+	if err := s.Store.WatchIssue(r.Context(), x.ID, r.PathValue("userId")); err != nil {
+		return err
+	}
+	return s.watcherList(w, r, x.ID)
 }
 
 func (s *Server) removeWatcher(w http.ResponseWriter, r *http.Request) error {
@@ -778,7 +1050,10 @@ func (s *Server) removeWatcher(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	return s.ok(w, map[string]any{"ok": s.Store.UnwatchIssue(r.Context(), x.ID, r.PathValue("userId")) == nil})
+	if err := s.Store.UnwatchIssue(r.Context(), x.ID, r.PathValue("userId")); err != nil {
+		return err
+	}
+	return s.watcherList(w, r, x.ID)
 }
 
 func (s *Server) listWatchers(w http.ResponseWriter, r *http.Request) error {
@@ -786,11 +1061,7 @@ func (s *Server) listWatchers(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	watchers, err := s.Store.Watchers(r.Context(), x.ID)
-	if err != nil {
-		return err
-	}
-	return s.ok(w, watchers)
+	return s.watcherList(w, r, x.ID)
 }
 
 func (s *Server) issueFeed(w http.ResponseWriter, r *http.Request) error {
@@ -798,16 +1069,15 @@ func (s *Server) issueFeed(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	feed, err := s.Store.IssueFeed(r.Context(), x.ID, queryInt(r, "limit", 300))
+	entries, next, err := s.issueFeedPage(r, x.ID)
 	if err != nil {
 		return err
 	}
-	u, _ := s.requireUser(r)
-	reactions, _ := s.Store.IssueReactions(r.Context(), x.ID, u.ID)
-	for i := range feed {
-		feed[i].Payload["reactions"] = reactions[feed[i].ID]
+	items := make([]map[string]any, 0, len(entries))
+	for _, e := range entries {
+		items = append(items, e.m)
 	}
-	return s.ok(w, feed)
+	return s.ok(w, map[string]any{"items": items, "nextCursor": next})
 }
 
 func (s *Server) issueFeedGrouped(w http.ResponseWriter, r *http.Request) error {
@@ -815,19 +1085,11 @@ func (s *Server) issueFeedGrouped(w http.ResponseWriter, r *http.Request) error 
 	if err != nil {
 		return err
 	}
-	feed, err := s.Store.IssueFeed(r.Context(), x.ID, queryInt(r, "limit", 300))
+	groups, next, err := s.issueFeedGroups(r, x.ID)
 	if err != nil {
 		return err
 	}
-	var comments, activity []store.Activity
-	for _, a := range feed {
-		if a.Kind == "comment" {
-			comments = append(comments, a)
-		} else {
-			activity = append(activity, a)
-		}
-	}
-	return s.ok(w, map[string]any{"comments": comments, "activity": activity})
+	return s.ok(w, map[string]any{"groups": groups, "nextCursor": next})
 }
 
 func (s *Server) issueFeedCounts(w http.ResponseWriter, r *http.Request) error {
@@ -835,17 +1097,11 @@ func (s *Server) issueFeedCounts(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	feed, err := s.Store.IssueFeed(r.Context(), x.ID, 5000)
+	counts, err := s.issueFeedCountsFor(r, x.ID)
 	if err != nil {
 		return err
 	}
-	comments := 0
-	for _, a := range feed {
-		if a.Kind == "comment" {
-			comments++
-		}
-	}
-	return s.ok(w, map[string]any{"comments": comments, "activity": len(feed) - comments})
+	return s.ok(w, counts)
 }
 
 func (s *Server) addComment(w http.ResponseWriter, r *http.Request) error {
@@ -872,7 +1128,7 @@ func (s *Server) addComment(w http.ResponseWriter, r *http.Request) error {
 	s.dispatch(r, p, x, "issue.commented", u, map[string]any{"body": in.Body})
 	s.notifyMentions(r, p, x, in.Body, u)
 	s.triggerAgents(r, p, x, nil, u, "mention")
-	return s.created(w, a)
+	return s.created(w, feedItemMap(*a, nil))
 }
 
 // commentIssue resolves the issue for a comment id.
@@ -921,7 +1177,10 @@ func (s *Server) editComment(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	out, _ := s.Store.CommentByID(r.Context(), a.ID)
-	return s.ok(w, out)
+	if out == nil {
+		return notFound("Comment not found")
+	}
+	return s.ok(w, feedItemMap(*out, s.commentReactions(r.Context(), out, u.ID)))
 }
 
 func (s *Server) deleteComment(w http.ResponseWriter, r *http.Request) error {
@@ -957,7 +1216,7 @@ func (s *Server) reactComment(w http.ResponseWriter, r *http.Request) error {
 	if err := s.Store.React(r.Context(), a.ID, u.ID, in.Emoji); err != nil {
 		return err
 	}
-	return s.ok(w, map[string]any{"ok": true})
+	return s.ok(w, s.commentReactions(r.Context(), a, u.ID))
 }
 
 func (s *Server) unreactComment(w http.ResponseWriter, r *http.Request) error {
@@ -970,7 +1229,7 @@ func (s *Server) unreactComment(w http.ResponseWriter, r *http.Request) error {
 	if err := s.Store.Unreact(r.Context(), a.ID, u.ID, emoji); err != nil {
 		return err
 	}
-	return s.ok(w, map[string]any{"ok": true})
+	return s.ok(w, s.commentReactions(r.Context(), a, u.ID))
 }
 
 func (s *Server) issueTimeline(w http.ResponseWriter, r *http.Request) error {
@@ -998,15 +1257,90 @@ func (s *Server) issueCycles(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) issueAgentRuns(w http.ResponseWriter, r *http.Request) error {
-	x, _, err := s.resolveIssue(r)
+	x, p, err := s.resolveIssue(r)
 	if err != nil {
 		return err
+	}
+	before := 0
+	if raw := strings.TrimSpace(r.URL.Query().Get("before")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 {
+			return badRequest("Invalid before")
+		}
+		before = n
+	}
+	limit := 25
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 50 {
+			return badRequest("Invalid limit")
+		}
+		limit = n
 	}
 	runs, err := s.Store.RunsForIssue(r.Context(), x.ID)
 	if err != nil {
 		return err
 	}
-	return s.ok(w, runs)
+	matching := []store.AgentRun{}
+	for _, run := range runs {
+		if run.ProjectID != p.ID {
+			continue
+		}
+		if before > 0 && run.ID >= before {
+			continue
+		}
+		matching = append(matching, run)
+	}
+	hasMore := len(matching) > limit
+	page := matching
+	if hasMore {
+		page = matching[:limit]
+	}
+	items := make([]map[string]any, 0, len(page))
+	for _, run := range page {
+		kind := run.AgentKind
+		if kind == "" {
+			kind = "internal"
+		}
+		nextAt := run.NextAttemptAt
+		if nextAt.IsZero() {
+			nextAt = run.CreatedAt
+		}
+		item := map[string]any{
+			"id":             run.ID,
+			"agentId":        run.AgentID,
+			"username":       run.AgentUsername,
+			"kind":           kind,
+			"status":         agentRunStatus(run.Status),
+			"executionState": agentRunExecutionState(run.Status),
+			"trigger":        run.Trigger,
+			"prompt":         run.Prompt,
+			"output":         run.Output,
+			"attempts":       run.Attempts,
+			"lastError":      run.LastError,
+			"createdAt":      run.CreatedAt,
+			"startedAt":      run.StartedAt,
+			"receivedAt":     nil,
+			"finishedAt":     run.FinishedAt,
+			"nextAttemptAt":  nextAt,
+		}
+		if run.InputTokens != nil || run.OutputTokens != nil {
+			in, out := 0, 0
+			if run.InputTokens != nil {
+				in = *run.InputTokens
+			}
+			if run.OutputTokens != nil {
+				out = *run.OutputTokens
+			}
+			item["contextTokens"] = in + out
+		}
+		items = append(items, item)
+	}
+	var nextCursor any
+	if hasMore && len(page) > 0 {
+		nextCursor = page[len(page)-1].ID
+	}
+	return s.ok(w, map[string]any{"items": items, "nextCursor": nextCursor})
 }
 
 func (s *Server) issueRunTrace(w http.ResponseWriter, r *http.Request) error {
@@ -1064,8 +1398,12 @@ func (s *Server) updateWorklog(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if _, err := s.Store.WorklogIssue(r.Context(), id); err != nil {
+	issueID, err := s.Store.WorklogIssue(r.Context(), id)
+	if err != nil {
 		return notFound("Time entry not found")
+	}
+	if err := s.requireIssueAccess(r, issueID); err != nil {
+		return err
 	}
 	var in struct {
 		Minutes *int    `json:"minutes"`
@@ -1085,8 +1423,12 @@ func (s *Server) deleteWorklog(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if _, err := s.Store.WorklogIssue(r.Context(), id); err != nil {
+	issueID, err := s.Store.WorklogIssue(r.Context(), id)
+	if err != nil {
 		return notFound("Time entry not found")
+	}
+	if err := s.requireIssueAccess(r, issueID); err != nil {
+		return err
 	}
 	if err := s.Store.DeleteWorklog(r.Context(), id); err != nil {
 		return err
@@ -1126,13 +1468,19 @@ func (s *Server) createChecklist(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	lists, _ := s.Store.Checklists(r.Context(), x.ID)
-	return s.created(w, map[string]any{"id": id, "checklists": lists})
+	created, err := s.Store.ChecklistByID(r.Context(), id)
+	if err != nil {
+		return err
+	}
+	return s.created(w, created)
 }
 
 func (s *Server) renameChecklist(w http.ResponseWriter, r *http.Request) error {
 	id, err := pathInt(r, "checklistId")
 	if err != nil {
+		return err
+	}
+	if err := s.checklistForRequest(r, id); err != nil {
 		return err
 	}
 	var in struct {
@@ -1144,12 +1492,19 @@ func (s *Server) renameChecklist(w http.ResponseWriter, r *http.Request) error {
 	if err := s.Store.RenameChecklist(r.Context(), id, in.Title); err != nil {
 		return err
 	}
-	return s.ok(w, map[string]any{"ok": true})
+	updated, err := s.Store.ChecklistByID(r.Context(), id)
+	if err != nil {
+		return err
+	}
+	return s.ok(w, updated)
 }
 
 func (s *Server) deleteChecklist(w http.ResponseWriter, r *http.Request) error {
 	id, err := pathInt(r, "checklistId")
 	if err != nil {
+		return err
+	}
+	if err := s.checklistForRequest(r, id); err != nil {
 		return err
 	}
 	return s.ok(w, map[string]any{"ok": s.Store.DeleteChecklist(r.Context(), id) == nil})
@@ -1160,25 +1515,40 @@ func (s *Server) addChecklistItem(w http.ResponseWriter, r *http.Request) error 
 	if err != nil {
 		return err
 	}
+	if err := s.checklistForRequest(r, id); err != nil {
+		return err
+	}
 	var in struct {
-		Title string `json:"title"`
+		Content string `json:"content"`
+		Title   string `json:"title"` // legacy alias
 	}
 	if err := decodeJSON(r, &in); err != nil {
 		return err
 	}
-	if strings.TrimSpace(in.Title) == "" {
+	content := in.Content
+	if strings.TrimSpace(content) == "" {
+		content = in.Title
+	}
+	if strings.TrimSpace(content) == "" {
 		return badRequest("Write the item first")
 	}
-	itemID, err := s.Store.AddChecklistItem(r.Context(), id, in.Title)
+	itemID, err := s.Store.AddChecklistItem(r.Context(), id, content)
 	if err != nil {
 		return err
 	}
-	return s.created(w, map[string]any{"id": itemID, "title": in.Title, "done": false})
+	item, err := s.Store.ChecklistItemByID(r.Context(), itemID)
+	if err != nil {
+		return err
+	}
+	return s.created(w, item)
 }
 
 func (s *Server) batchChecklistItems(w http.ResponseWriter, r *http.Request) error {
 	id, err := pathInt(r, "checklistId")
 	if err != nil {
+		return err
+	}
+	if err := s.checklistForRequest(r, id); err != nil {
 		return err
 	}
 	var in struct {
@@ -1209,22 +1579,42 @@ func (s *Server) updateChecklistItem(w http.ResponseWriter, r *http.Request) err
 	if err != nil {
 		return err
 	}
+	if err := s.checklistItemForRequest(r, id); err != nil {
+		return err
+	}
 	var in struct {
-		Title *string `json:"title"`
-		Done  *bool   `json:"done"`
+		Content   *string `json:"content"`
+		Title     *string `json:"title"` // legacy alias
+		Done      *bool   `json:"done"`
+		Completed *bool   `json:"completed"` // legacy alias
 	}
 	if err := decodeJSON(r, &in); err != nil {
 		return err
 	}
-	if err := s.Store.UpdateChecklistItem(r.Context(), id, in.Title, in.Done); err != nil {
+	content := in.Content
+	if content == nil {
+		content = in.Title
+	}
+	done := in.Done
+	if done == nil {
+		done = in.Completed
+	}
+	if err := s.Store.UpdateChecklistItem(r.Context(), id, content, done); err != nil {
 		return err
 	}
-	return s.ok(w, map[string]any{"ok": true})
+	item, err := s.Store.ChecklistItemByID(r.Context(), id)
+	if err != nil {
+		return err
+	}
+	return s.ok(w, item)
 }
 
 func (s *Server) deleteChecklistItem(w http.ResponseWriter, r *http.Request) error {
 	id, err := pathInt(r, "itemId")
 	if err != nil {
+		return err
+	}
+	if err := s.checklistItemForRequest(r, id); err != nil {
 		return err
 	}
 	return s.ok(w, map[string]any{"ok": s.Store.DeleteChecklistItem(r.Context(), id) == nil})
@@ -1270,6 +1660,7 @@ func (s *Server) bulkUpdate(w http.ResponseWriter, r *http.Request) error {
 	if len(in.IDs) == 0 || len(patchMap) == 0 {
 		return badRequest("Select issues and at least one change")
 	}
+	patch, changes := normalizeIssuePatch(patchMap)
 	u, _ := s.requireUser(r)
 	updated := 0
 	for _, id := range in.IDs {
@@ -1277,12 +1668,12 @@ func (s *Server) bulkUpdate(w http.ResponseWriter, r *http.Request) error {
 		if err != nil || x.ProjectID != p.ID {
 			continue
 		}
-		if _, err := s.Store.UpdateIssue(r.Context(), id, store.IssuePatch(patchMap)); err != nil {
+		if _, err := s.Store.UpdateIssue(r.Context(), id, patch); err != nil {
 			continue
 		}
 		updated++
 	}
-	s.Store.LogActivity(r.Context(), nil, u, "issues.bulk_updated", map[string]any{"count": updated, "fields": patchMap})
+	s.Store.LogActivity(r.Context(), nil, u, "issues.bulk_updated", map[string]any{"count": updated, "fields": changes})
 	return s.ok(w, map[string]any{"updated": updated})
 }
 
@@ -1365,18 +1756,33 @@ func (s *Server) bulkArchive(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	ids, err := bulkIDs(r)
+	ids, d, err := bulkDisposition(r)
 	if err != nil {
 		return err
 	}
+	ids = s.projectIssueIDs(r, p.ID, ids)
+	u, _ := s.requireUser(r)
 	restore := queryBool(r, "restore") || r.URL.Query().Get("mode") == "restore"
+	if restore {
+		n := 0
+		for _, id := range ids {
+			if err := s.Store.ArchiveIssue(r.Context(), id, false); err == nil {
+				_ = s.Store.CascadeArchiveSubtree(r.Context(), p.ID, id, false)
+				n++
+			}
+		}
+		return s.ok(w, map[string]any{"archived": n})
+	}
+	parents, err := s.validateSubtaskDisposition(r.Context(), p.ID, ids, d)
+	if err != nil {
+		return err
+	}
+	if _, err := s.disposeSubtasks(r.Context(), p.ID, parents, "archive", d, u); err != nil {
+		return err
+	}
 	n := 0
 	for _, id := range ids {
-		x, err := s.Store.IssueByID(r.Context(), id)
-		if err != nil || x.ProjectID != p.ID {
-			continue
-		}
-		if err := s.Store.ArchiveIssue(r.Context(), id, !restore); err == nil {
+		if err := s.Store.ArchiveIssue(r.Context(), id, true); err == nil {
 			n++
 		}
 	}
@@ -1388,19 +1794,30 @@ func (s *Server) bulkDelete(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	ids, err := bulkIDs(r)
+	ids, d, err := bulkDisposition(r)
+	if err != nil {
+		return err
+	}
+	ids = s.projectIssueIDs(r, p.ID, ids)
+	u, _ := s.requireUser(r)
+	parents, err := s.validateSubtaskDisposition(r.Context(), p.ID, ids, d)
+	if err != nil {
+		return err
+	}
+	keys, err := s.disposeSubtasks(r.Context(), p.ID, parents, "delete", d, u)
 	if err != nil {
 		return err
 	}
 	n := 0
 	for _, id := range ids {
-		x, err := s.Store.IssueByID(r.Context(), id)
-		if err != nil || x.ProjectID != p.ID {
-			continue
-		}
+		own, _ := s.Store.AttachmentStorageKeys(r.Context(), id, false)
 		if err := s.Store.DeleteIssue(r.Context(), id); err == nil {
 			n++
+			keys = append(keys, own...)
 		}
+	}
+	for _, key := range keys {
+		_ = s.Storage.Delete(key)
 	}
 	return s.ok(w, map[string]any{"deleted": n})
 }
@@ -1431,24 +1848,11 @@ func (s *Server) moveSubtasks(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) getIssue(w http.ResponseWriter, r *http.Request) error {
-	x, p, err := s.resolveIssue(r)
+	x, _, err := s.resolveIssue(r)
 	if err != nil {
 		return err
 	}
-	u, _ := s.requireUser(r)
-	feed, _ := s.Store.IssueFeed(r.Context(), x.ID, 100)
-	subtasks, _ := s.Store.Subtasks(r.Context(), x.ID)
-	checklists, _ := s.Store.Checklists(r.Context(), x.ID)
-	fields, _ := s.Store.IssueFieldValues(r.Context(), x.ID)
-	attachments, _ := s.Store.Attachments(r.Context(), x.ID)
-	links, _ := s.Store.IssueLinks(r.Context(), x.ID)
-	timeline, _ := s.Store.IssueTimeline(r.Context(), x.ID)
-	columns, _ := s.Store.Columns(r.Context(), p.ID)
-	watchers, _ := s.Store.Watchers(r.Context(), x.ID)
-	return s.ok(w, map[string]any{"issue": x, "project": p, "feed": feed, "subtasks": subtasks,
-		"checklists": checklists, "fields": fields, "attachments": attachments, "links": links,
-		"timeline": timeline, "columns": columns, "watchers": watchers,
-		"favorite": s.Store.IsFavorite(r.Context(), x.ID, u.ID), "watching": s.Store.IsWatching(r.Context(), x.ID, u.ID)})
+	return s.ok(w, s.webIssueDetail(r.Context(), x))
 }
 
 // ---------------- attachments ----------------
@@ -1550,9 +1954,15 @@ func (s *Server) deleteAttachmentRow(w http.ResponseWriter, r *http.Request) err
 	if err != nil {
 		return err
 	}
-	id, err := pathInt(r, "attachmentId")
+	raw := r.PathValue("attachmentId")
+	id, err := strconv.Atoi(raw)
 	if err != nil {
-		return err
+		// The API exposes an attachment's public id, not its row id.
+		att, _, err := s.Store.AttachmentByPublicID(r.Context(), raw)
+		if err != nil || att.IssueID != x.ID {
+			return notFound("Attachment not found")
+		}
+		id = att.ID
 	}
 	key, err := s.Store.DeleteAttachment(r.Context(), id, x.ID)
 	if err != nil {
@@ -1588,20 +1998,45 @@ func (s *Server) shareIssue(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	var in struct {
-		ExpiresInDays int  `json:"expiresInDays"`
-		Extended      bool `json:"extended"`
+		ExpiresInDays int             `json:"expiresInDays"`
+		ExpiresAt     jsonOpt[string] `json:"expiresAt"`
+		Extended      *bool           `json:"extended"`
 	}
 	_ = decodeJSON(r, &in)
-	token := randomToken(24)
+	// A live link keeps its token, like upstream: the same call only changes
+	// what it exposes or when it expires.
+	live := x.ShareToken != nil && *x.ShareToken != "" && (x.ShareExpiresAt == nil || x.ShareExpiresAt.After(time.Now()))
+	token := randomUUID()
 	var expires *time.Time
-	if in.ExpiresInDays > 0 {
+	extended := false
+	if live {
+		token = *x.ShareToken
+		expires = x.ShareExpiresAt
+		extended = x.ShareExtended
+	}
+	if in.Extended != nil {
+		extended = *in.Extended
+	}
+	if in.ExpiresAt.Set {
+		expires = nil
+		if in.ExpiresAt.Value != nil && strings.TrimSpace(*in.ExpiresAt.Value) != "" {
+			parsed, perr := time.Parse(time.RFC3339, *in.ExpiresAt.Value)
+			if perr != nil {
+				return badRequest("Invalid expiry time")
+			}
+			expires = &parsed
+		}
+	} else if in.ExpiresInDays > 0 {
 		t := time.Now().Add(time.Duration(in.ExpiresInDays) * 24 * time.Hour)
 		expires = &t
 	}
-	if err := s.Store.ShareIssue(r.Context(), x.ID, &token, in.Extended, expires); err != nil {
+	if expires != nil && !expires.After(time.Now()) {
+		return badRequest("expiresAt must be in the future")
+	}
+	if err := s.Store.ShareIssue(r.Context(), x.ID, &token, extended, expires); err != nil {
 		return err
 	}
-	return s.ok(w, map[string]any{"token": token, "url": "/share/issue/" + token})
+	return s.ok(w, map[string]any{"token": token, "expiresAt": expires})
 }
 
 func (s *Server) unshareIssue(w http.ResponseWriter, r *http.Request) error {
@@ -1612,7 +2047,8 @@ func (s *Server) unshareIssue(w http.ResponseWriter, r *http.Request) error {
 	if err := s.Store.ShareIssue(r.Context(), x.ID, nil, false, nil); err != nil {
 		return err
 	}
-	return s.ok(w, map[string]any{"ok": true})
+	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
 func (s *Server) notifyMention(r *http.Request, p *store.Project, x *store.IssueWithMeta, userID string, actor *store.User) {

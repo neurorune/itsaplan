@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
@@ -48,6 +49,7 @@ func (s *Server) registerPlanning(mux *http.ServeMux) {
 
 	// views
 	mux.HandleFunc("GET /projects/{projectRef}/views", s.h(s.listViews))
+	mux.HandleFunc("GET /projects/{projectRef}/views/{viewId}", s.h(s.getProjectView))
 	mux.HandleFunc("POST /projects/{projectRef}/views", s.h(s.createView))
 	mux.HandleFunc("PATCH /views/{viewId}", s.h(s.updateView))
 	mux.HandleFunc("DELETE /views/{viewId}", s.h(s.deleteView))
@@ -56,6 +58,7 @@ func (s *Server) registerPlanning(mux *http.ServeMux) {
 
 	// custom fields
 	mux.HandleFunc("GET /projects/{projectRef}/custom-fields", s.h(s.listCustomFields))
+	mux.HandleFunc("GET /projects/{projectRef}/custom-fields/{fieldId}", s.h(s.getCustomField))
 	mux.HandleFunc("POST /projects/{projectRef}/custom-fields", s.h(s.createCustomField))
 	mux.HandleFunc("PATCH /projects/{projectRef}/custom-fields/{fieldId}", s.h(s.updateCustomField))
 	mux.HandleFunc("DELETE /projects/{projectRef}/custom-fields/{fieldId}", s.h(s.deleteCustomField))
@@ -67,28 +70,50 @@ func (s *Server) registerPlanning(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /dashboards/{dashboardId}", s.h(s.updateDashboard))
 	mux.HandleFunc("DELETE /dashboards/{dashboardId}", s.h(s.deleteDashboard))
 	mux.HandleFunc("GET /dashboards/{dashboardId}", s.h(s.getDashboard))
+
+	s.registerPlanningWeb(mux)
+	s.registerJoinRequests(mux)
 }
 
 // ---------------- cycles ----------------
 
 func (s *Server) listCycles(w http.ResponseWriter, r *http.Request) error {
-	p, _, _, err := s.project(r, r.PathValue("projectRef"))
+	p, team, _, err := s.project(r, r.PathValue("projectRef"))
 	if err != nil {
 		return err
 	}
-	cycles, err := s.Store.Cycles(r.Context(), p.ID, queryBool(r, "includeCompleted"))
+	var cycles []store.Cycle
+	if team != nil {
+		cycles, err = s.Store.ProjectAndTeamCycles(r.Context(), p.ID, team.ID, queryBool(r, "includeCompleted"))
+	} else {
+		cycles, err = s.Store.Cycles(r.Context(), p.ID, queryBool(r, "includeCompleted"))
+	}
 	if err != nil {
 		return err
 	}
-	return s.ok(w, cycles)
+	if r.URL.Query().Get("status") == "planned" {
+		planned := []store.Cycle{}
+		for _, c := range cycles {
+			if webCycleStatus(c.StartDate, c.EndDate, c.CompletedAt) != "completed" {
+				planned = append(planned, c)
+			}
+		}
+		cycles = planned
+	}
+	return s.ok(w, s.cycleListMaps(r.Context(), cycles))
 }
 
 func (s *Server) completedCycles(w http.ResponseWriter, r *http.Request) error {
-	p, _, _, err := s.project(r, r.PathValue("projectRef"))
+	p, team, _, err := s.project(r, r.PathValue("projectRef"))
 	if err != nil {
 		return err
 	}
-	cycles, err := s.Store.Cycles(r.Context(), p.ID, true)
+	var cycles []store.Cycle
+	if team != nil {
+		cycles, err = s.Store.ProjectAndTeamCycles(r.Context(), p.ID, team.ID, true)
+	} else {
+		cycles, err = s.Store.Cycles(r.Context(), p.ID, true)
+	}
 	if err != nil {
 		return err
 	}
@@ -98,22 +123,39 @@ func (s *Server) completedCycles(w http.ResponseWriter, r *http.Request) error {
 			out = append(out, c)
 		}
 	}
-	return s.ok(w, out)
+	page := queryInt(r, "page", 1)
+	pageSize := queryInt(r, "pageSize", 20)
+	total := len(out)
+	start := (page - 1) * pageSize
+	if start > total {
+		start = total
+	}
+	end := start + pageSize
+	if end > total {
+		end = total
+	}
+	return s.ok(w, webPage(s.cycleListMaps(r.Context(), out[start:end]), total, page, pageSize))
 }
 
 func (s *Server) cycleOptions(w http.ResponseWriter, r *http.Request) error {
-	p, _, _, err := s.project(r, r.PathValue("projectRef"))
+	p, team, _, err := s.project(r, r.PathValue("projectRef"))
 	if err != nil {
 		return err
 	}
-	cycles, _ := s.Store.Cycles(r.Context(), p.ID, false)
+	var cycles []store.Cycle
+	if team != nil {
+		cycles, _ = s.Store.ProjectAndTeamCycles(r.Context(), p.ID, team.ID, false)
+	} else {
+		cycles, _ = s.Store.Cycles(r.Context(), p.ID, false)
+	}
 	type option struct {
-		ID   int    `json:"id"`
-		Name string `json:"name"`
+		ID     int    `json:"id"`
+		Name   string `json:"name"`
+		Status string `json:"status"`
 	}
 	out := []option{}
 	for _, c := range cycles {
-		out = append(out, option{c.ID, c.Name})
+		out = append(out, option{c.ID, c.Name, webCycleStatus(c.StartDate, c.EndDate, c.CompletedAt)})
 	}
 	return s.ok(w, out)
 }
@@ -123,11 +165,7 @@ func (s *Server) cycleVelocity(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	v, err := s.Store.Velocity(r.Context(), p.ID, queryInt(r, "limit", 8))
-	if err != nil {
-		return err
-	}
-	return s.ok(w, v)
+	return s.ok(w, s.cycleVelocityMap(r, p, queryInt(r, "count", queryInt(r, "limit", 7))))
 }
 
 func parseDate(s string) time.Time {
@@ -141,9 +179,12 @@ func parseDate(s string) time.Time {
 }
 
 func (s *Server) createCycle(w http.ResponseWriter, r *http.Request) error {
-	p, _, _, err := s.project(r, r.PathValue("projectRef"))
+	p, team, _, err := s.project(r, r.PathValue("projectRef"))
 	if err != nil {
 		return err
+	}
+	if team != nil && s.Store.TeamRunsTeamCycles(r.Context(), team.ID) {
+		return statusErr(http.StatusConflict, "The team plans in team cycles")
 	}
 	var in struct {
 		Name      string `json:"name"`
@@ -174,7 +215,7 @@ func (s *Server) createCycle(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	return s.created(w, full)
+	return s.created(w, s.cycleResponseMap(r.Context(), full))
 }
 
 func (s *Server) resolveCycle(r *http.Request) (*store.Cycle, *store.Project, error) {
@@ -186,6 +227,9 @@ func (s *Server) resolveCycle(r *http.Request) (*store.Cycle, *store.Project, er
 	if err != nil {
 		return nil, nil, notFound("Cycle not found")
 	}
+	if c.TeamID != nil {
+		return c, nil, nil
+	}
 	p, _, _, err := s.projectByID(r, c.ProjectID)
 	if err != nil {
 		return nil, nil, notFound("Cycle not found")
@@ -193,13 +237,29 @@ func (s *Server) resolveCycle(r *http.Request) (*store.Cycle, *store.Project, er
 	return c, p, nil
 }
 
+// canManageCycle checks a cycle's own owner: its project, or its team for a
+// team cycle.
+func (s *Server) canManageCycle(r *http.Request, c *store.Cycle, p *store.Project) bool {
+	u := authUser(r)
+	if p != nil {
+		return s.canManageProject(r, u, p)
+	}
+	if c.TeamID == nil {
+		return false
+	}
+	team, _, err := s.team(r, *c.TeamID)
+	if err != nil {
+		return false
+	}
+	return s.canManageTeam(r, u, team)
+}
+
 func (s *Server) getCycle(w http.ResponseWriter, r *http.Request) error {
 	c, _, err := s.resolveCycle(r)
 	if err != nil {
 		return err
 	}
-	issues, _ := s.Store.CycleIssues(r.Context(), c.ID)
-	return s.ok(w, map[string]any{"cycle": c, "issues": issues})
+	return s.ok(w, s.cycleResponseMap(r.Context(), c))
 }
 
 func (s *Server) cycleIssues(w http.ResponseWriter, r *http.Request) error {
@@ -215,31 +275,11 @@ func (s *Server) cycleIssues(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) cycleReport(w http.ResponseWriter, r *http.Request) error {
-	c, p, err := s.resolveCycle(r)
+	c, _, err := s.resolveCycle(r)
 	if err != nil {
 		return err
 	}
-	issues, _ := s.Store.CycleIssues(r.Context(), c.ID)
-	totalPoints, donePoints := 0.0, 0.0
-	for _, x := range issues {
-		pts := 1.0
-		if x.EstimatePoints != nil {
-			pts = *x.EstimatePoints
-		}
-		totalPoints += pts
-		if x.StateType == "completed" {
-			donePoints += pts
-		}
-	}
-	all, _ := s.Store.Cycles(r.Context(), p.ID, true)
-	var prev *store.Cycle
-	for i := range all {
-		if all[i].EndDate.Before(c.StartDate) && (prev == nil || all[i].EndDate.After(prev.EndDate)) {
-			prev = &all[i]
-		}
-	}
-	return s.ok(w, map[string]any{"cycle": c, "issues": issues, "points": map[string]any{"total": totalPoints, "completed": donePoints},
-		"previous": prev})
+	return s.ok(w, s.cycleReportMap(r, c))
 }
 
 func (s *Server) updateCycle(w http.ResponseWriter, r *http.Request) error {
@@ -247,7 +287,7 @@ func (s *Server) updateCycle(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if !s.canManageProject(r, authUser(r), p) {
+	if !s.canManageCycle(r, c, p) {
 		return forbidden("Only project admins can change cycles")
 	}
 	var in struct {
@@ -274,7 +314,8 @@ func (s *Server) updateCycle(w http.ResponseWriter, r *http.Request) error {
 	if err := s.Store.UpdateCycle(r.Context(), c); err != nil {
 		return err
 	}
-	return s.ok(w, c)
+	full, _ := s.Store.CycleByID(r.Context(), c.ID)
+	return s.ok(w, s.cycleResponseMap(r.Context(), full))
 }
 
 func (s *Server) deleteCycle(w http.ResponseWriter, r *http.Request) error {
@@ -282,7 +323,7 @@ func (s *Server) deleteCycle(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if !s.canManageProject(r, authUser(r), p) {
+	if !s.canManageCycle(r, c, p) {
 		return forbidden("Only project admins can delete cycles")
 	}
 	if err := s.Store.DeleteCycle(r.Context(), c.ID); err != nil {
@@ -296,14 +337,14 @@ func (s *Server) finishCycle(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if !s.canManageProject(r, authUser(r), p) {
+	if !s.canManageCycle(r, c, p) {
 		return forbidden("Only project admins can finish cycles")
 	}
 	if err := s.Store.FinishCycle(r.Context(), c.ID); err != nil {
 		return err
 	}
 	full, _ := s.Store.CycleByID(r.Context(), c.ID)
-	return s.ok(w, full)
+	return s.ok(w, s.cycleResponseMap(r.Context(), full))
 }
 
 func (s *Server) startNextCycle(w http.ResponseWriter, r *http.Request) error {
@@ -311,7 +352,7 @@ func (s *Server) startNextCycle(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if !s.canManageProject(r, authUser(r), p) {
+	if !s.canManageCycle(r, c, p) {
 		return forbidden("Only project admins can start cycles")
 	}
 	days := int(c.EndDate.Sub(c.StartDate).Hours() / 24)
@@ -322,13 +363,23 @@ func (s *Server) startNextCycle(w http.ResponseWriter, r *http.Request) error {
 	if start.Before(c.EndDate) {
 		start = c.EndDate
 	}
-	next := &store.Cycle{ProjectID: p.ID, Name: "Cycle " + start.Format("Jan 2"), Goal: c.Goal,
+	next := &store.Cycle{TeamID: c.TeamID, Name: "Cycle " + start.Format("Jan 2"), Goal: c.Goal,
 		StartDate: start, EndDate: start.AddDate(0, 0, days)}
+	if p != nil {
+		next.ProjectID = p.ID
+	}
 	if err := s.Store.CreateCycle(r.Context(), next); err != nil {
 		return err
 	}
+	if err := s.Store.FinishCycle(r.Context(), c.ID); err != nil {
+		return err
+	}
+	moved, err := s.Store.TransferCycleIssues(r.Context(), c.ID, &next.ID)
+	if err != nil {
+		return err
+	}
 	full, _ := s.Store.CycleByID(r.Context(), next.ID)
-	return s.created(w, full)
+	return s.ok(w, map[string]any{"cycle": s.cycleResponseMap(r.Context(), full), "moved": moved})
 }
 
 func (s *Server) transferCycle(w http.ResponseWriter, r *http.Request) error {
@@ -336,7 +387,7 @@ func (s *Server) transferCycle(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if !s.canManageProject(r, authUser(r), p) {
+	if !s.canManageCycle(r, c, p) {
 		return forbidden("Only project admins can transfer issues")
 	}
 	var in struct {
@@ -361,13 +412,19 @@ func (s *Server) listAllCycles(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	projects, _ := s.Store.ProjectsForUser(r.Context(), ws.ID, u.ID, s.Store.IsWorkspaceManager(r.Context(), ws.ID, u.ID))
+	all := s.Store.IsWorkspaceManager(r.Context(), ws.ID, u.ID)
+	projects, _ := s.Store.ProjectsForUser(r.Context(), ws.ID, u.ID, all)
 	out := []store.Cycle{}
 	for _, p := range projects {
 		cycles, _ := s.Store.Cycles(r.Context(), p.ID, false)
 		out = append(out, cycles...)
 	}
-	return s.ok(w, out)
+	teams, _ := s.Store.Teams(r.Context(), ws.ID, u.ID, all)
+	for _, t := range teams {
+		cycles, _ := s.Store.TeamCycles(r.Context(), t.ID, false)
+		out = append(out, cycles...)
+	}
+	return s.ok(w, s.cycleListMaps(r.Context(), out))
 }
 
 // ---------------- initiatives ----------------
@@ -377,11 +434,24 @@ func (s *Server) listInitiatives(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	list, err := s.Store.Initiatives(r.Context(), p.ID, r.URL.Query().Get("status"))
+	u, _ := s.requireUser(r)
+	list, err := s.Store.Initiatives(r.Context(), p.ID, "")
 	if err != nil {
 		return err
 	}
-	return s.ok(w, list)
+	list = initiativeFiltered(list, r)
+	page := queryInt(r, "page", 1)
+	pageSize := queryInt(r, "pageSize", 50)
+	total := len(list)
+	start := (page - 1) * pageSize
+	if start > total {
+		start = total
+	}
+	end := start + pageSize
+	if end > total {
+		end = total
+	}
+	return s.ok(w, webPage(s.initiativeListMaps(r, u, list[start:end]), total, page, pageSize))
 }
 
 func (s *Server) favoriteInitiatives(w http.ResponseWriter, r *http.Request) error {
@@ -404,19 +474,29 @@ func (s *Server) favoriteInitiatives(w http.ResponseWriter, r *http.Request) err
 }
 
 func (s *Server) initiativeOptions(w http.ResponseWriter, r *http.Request) error {
-	p, _, _, err := s.project(r, r.PathValue("projectRef"))
+	p, team, _, err := s.project(r, r.PathValue("projectRef"))
 	if err != nil {
 		return err
 	}
 	list, _ := s.Store.Initiatives(r.Context(), p.ID, "")
-	type option struct {
-		ID     int    `json:"id"`
-		Title  string `json:"title"`
-		Status string `json:"status"`
-	}
-	out := []option{}
+	search := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("search")))
+	include, _ := strconv.Atoi(r.URL.Query().Get("include"))
+	out := []map[string]any{}
 	for _, x := range list {
-		out = append(out, option{x.ID, x.Title, x.Status})
+		if search != "" && !strings.Contains(strings.ToLower(x.Title), search) {
+			continue
+		}
+		closed := x.Status == "completed" || x.Status == "canceled"
+		if closed && include != x.ID {
+			continue
+		}
+		var teamID any
+		if x.TeamID != nil {
+			teamID = *x.TeamID
+		} else if team != nil {
+			teamID = team.ID
+		}
+		out = append(out, map[string]any{"id": x.ID, "title": x.Title, "status": x.Status, "teamId": teamID})
 	}
 	return s.ok(w, out)
 }
@@ -441,10 +521,11 @@ type initiativeInput struct {
 	Priority    *string `json:"priority"`
 	StartDate   *string `json:"startDate"`
 	TargetDate  *string `json:"targetDate"`
+	TeamID      *int    `json:"teamId"`
 }
 
 func (s *Server) createInitiative(w http.ResponseWriter, r *http.Request) error {
-	p, _, _, err := s.project(r, r.PathValue("projectRef"))
+	p, team, _, err := s.project(r, r.PathValue("projectRef"))
 	if err != nil {
 		return err
 	}
@@ -458,8 +539,8 @@ func (s *Server) createInitiative(w http.ResponseWriter, r *http.Request) error 
 	if in.Status == "" {
 		in.Status = "planned"
 	}
-	x := &store.Initiative{ProjectID: p.ID, Title: strings.TrimSpace(in.Title), Description: in.Description,
-		Status: in.Status, OwnerUserID: in.OwnerUserID, Priority: in.Priority,
+	x := &store.Initiative{ProjectID: p.ID, TeamID: &team.ID, Title: strings.TrimSpace(in.Title),
+		Description: in.Description, Status: in.Status, OwnerUserID: in.OwnerUserID, Priority: in.Priority,
 		StartDate: parseTimePtr(in.StartDate), TargetDate: parseTimePtr(in.TargetDate)}
 	if err := s.Store.CreateInitiative(r.Context(), x); err != nil {
 		return err
@@ -468,7 +549,8 @@ func (s *Server) createInitiative(w http.ResponseWriter, r *http.Request) error 
 	if err != nil {
 		return err
 	}
-	return s.created(w, full)
+	u, _ := s.requireUser(r)
+	return s.created(w, s.initiativeResponseMap(r, full, u))
 }
 
 func (s *Server) resolveInitiative(r *http.Request) (*store.Initiative, *store.Project, error) {
@@ -493,17 +575,7 @@ func (s *Server) getInitiative(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	u, _ := s.requireUser(r)
-	issues, _ := s.Store.InitiativeIssues(r.Context(), x.ID)
-	feed, _ := s.Store.InitiativeFeed(r.Context(), x.ID)
-	atts, _ := s.Store.InitiativeAttachments(r.Context(), x.ID)
-	favorites, _ := s.Store.InitiativeFavoriteIDs(r.Context(), x.ProjectID, u.ID)
-	fav := false
-	for _, id := range favorites {
-		if id == x.ID {
-			fav = true
-		}
-	}
-	return s.ok(w, map[string]any{"initiative": x, "issues": issues, "feed": feed, "attachments": atts, "favorite": fav})
+	return s.ok(w, s.initiativeResponseMap(r, x, u))
 }
 
 func (s *Server) updateInitiativeHandler(w http.ResponseWriter, r *http.Request) error {
@@ -536,11 +608,15 @@ func (s *Server) updateInitiativeHandler(w http.ResponseWriter, r *http.Request)
 	if in.TargetDate != nil {
 		x.TargetDate = parseTimePtr(in.TargetDate)
 	}
+	if in.TeamID != nil {
+		x.TeamID = in.TeamID
+	}
 	if err := s.Store.UpdateInitiative(r.Context(), x); err != nil {
 		return err
 	}
 	full, _ := s.Store.InitiativeByID(r.Context(), x.ID)
-	return s.ok(w, full)
+	u, _ := s.requireUser(r)
+	return s.ok(w, s.initiativeResponseMap(r, full, u))
 }
 
 func (s *Server) deleteInitiativeHandler(w http.ResponseWriter, r *http.Request) error {
@@ -588,11 +664,54 @@ func (s *Server) initiativeFeed(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	feed, err := s.Store.InitiativeFeed(r.Context(), x.ID)
+	limit := queryInt(r, "limit", 25)
+	var before *time.Time
+	beforeID := 0
+	if raw := r.URL.Query().Get("cursor"); raw != "" {
+		var cursor struct {
+			TS string `json:"ts"`
+			ID int    `json:"id"`
+		}
+		if json.Unmarshal([]byte(raw), &cursor) == nil {
+			for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+				if t, err := time.Parse(layout, cursor.TS); err == nil {
+					before = &t
+					beforeID = cursor.ID
+					break
+				}
+			}
+		}
+	}
+	feed, hasMore, err := s.Store.InitiativeFeedPage(r.Context(), x.ID, before, beforeID, limit)
 	if err != nil {
 		return err
 	}
-	return s.ok(w, feed)
+	items := []map[string]any{}
+	for _, a := range feed {
+		item := map[string]any{
+			"id": a.ID, "source": "initiative", "kind": a.Kind, "actorUserId": a.ActorUserID,
+			"actorName": a.ActorName, "body": a.Body, "action": a.Action, "payload": a.Payload,
+			"createdAt": a.CreatedAt, "issueId": a.IssueID, "issueIdentifier": nil, "projectRef": nil,
+		}
+		if a.IssueID != nil {
+			item["source"] = "issue"
+			if issue, err := s.Store.IssueByID(r.Context(), *a.IssueID); err == nil {
+				item["issueIdentifier"] = issue.Key
+				if p, err := s.Store.ProjectByID(r.Context(), issue.ProjectID); err == nil {
+					if t, err := s.Store.TeamByID(r.Context(), p.TeamID); err == nil {
+						item["projectRef"] = teamRefOf(t) + "." + p.Key
+					}
+				}
+			}
+		}
+		items = append(items, item)
+	}
+	var nextCursor any
+	if hasMore && len(feed) > 0 {
+		last := feed[len(feed)-1]
+		nextCursor = map[string]any{"ts": last.CreatedAt.UTC().Format(time.RFC3339Nano), "id": last.ID}
+	}
+	return s.ok(w, map[string]any{"items": items, "nextCursor": nextCursor})
 }
 
 func (s *Server) addInitiativeComment(w http.ResponseWriter, r *http.Request) error {
@@ -622,22 +741,7 @@ func (s *Server) initiativeReport(w http.ResponseWriter, r *http.Request) error 
 	if err != nil {
 		return err
 	}
-	issues, _ := s.Store.InitiativeIssues(r.Context(), x.ID)
-	byState := map[string]int{}
-	points, donePoints := 0.0, 0.0
-	for _, i := range issues {
-		byState[i.StateType]++
-		pts := 1.0
-		if i.EstimatePoints != nil {
-			pts = *i.EstimatePoints
-		}
-		points += pts
-		if i.StateType == "completed" {
-			donePoints += pts
-		}
-	}
-	return s.ok(w, map[string]any{"initiative": x, "issues": issues, "byState": byState,
-		"points": map[string]any{"total": points, "completed": donePoints}})
+	return s.ok(w, s.initiativeReportMap(r, x))
 }
 
 func (s *Server) initiativeIssues(w http.ResponseWriter, r *http.Request) error {
@@ -663,12 +767,17 @@ func (s *Server) searchInitiatives(w http.ResponseWriter, r *http.Request) error
 	}
 	projects, _ := s.Store.ProjectsForUser(r.Context(), ws.ID, u.ID, s.Store.IsWorkspaceManager(r.Context(), ws.ID, u.ID))
 	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
-	out := []store.Initiative{}
+	projectID, _ := strconv.Atoi(r.URL.Query().Get("projectId"))
+	out := []map[string]any{}
 	for _, p := range projects {
+		if projectID > 0 && p.ID != projectID {
+			continue
+		}
 		list, _ := s.Store.Initiatives(r.Context(), p.ID, "")
 		for _, x := range list {
 			if q == "" || strings.Contains(strings.ToLower(x.Title), q) {
-				out = append(out, x)
+				out = append(out, map[string]any{"id": x.ID, "title": x.Title,
+					"workspaceId": ws.ID, "teamId": x.TeamID, "status": x.Status})
 			}
 		}
 	}
@@ -742,7 +851,28 @@ func (s *Server) listViews(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	return s.ok(w, views)
+	out := make([]map[string]any, 0, len(views))
+	for i := range views {
+		out = append(out, s.Store.ViewResponseMap(r.Context(), &views[i], u.ID))
+	}
+	return s.ok(w, out)
+}
+
+func (s *Server) getProjectView(w http.ResponseWriter, r *http.Request) error {
+	p, _, _, err := s.project(r, r.PathValue("projectRef"))
+	if err != nil {
+		return err
+	}
+	id, err := pathInt(r, "viewId")
+	if err != nil {
+		return err
+	}
+	v, err := s.Store.ViewByID(r.Context(), id)
+	if err != nil || v.ProjectID != p.ID {
+		return notFound("View not found")
+	}
+	u, _ := s.requireUser(r)
+	return s.ok(w, s.Store.ViewResponseMap(r.Context(), v, u.ID))
 }
 
 func (s *Server) createView(w http.ResponseWriter, r *http.Request) error {
@@ -837,11 +967,52 @@ func (s *Server) shareView(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	token := randomToken(24)
-	if err := s.Store.ShareView(r.Context(), v.ID, &token); err != nil {
+	var in struct {
+		Extended  *bool           `json:"extended"`
+		ExpiresAt jsonOpt[string] `json:"expiresAt"`
+	}
+	_ = decodeJSON(r, &in)
+	out, err := s.enableViewShare(r, v, in.Extended, in.ExpiresAt)
+	if err != nil {
 		return err
 	}
-	return s.ok(w, map[string]any{"token": token, "url": "/share/view/" + token})
+	return s.ok(w, out)
+}
+
+// enableViewShare creates or updates a view's public link and reports
+// upstream's ShareState: the token and when the link expires. An omitted
+// field keeps the value of a live link; a fresh link starts with extended off
+// and no expiry.
+func (s *Server) enableViewShare(r *http.Request, v *store.View, extended *bool, expiresAt jsonOpt[string]) (map[string]any, error) {
+	live := v.ShareToken != nil && *v.ShareToken != "" && (v.ShareExpiresAt == nil || v.ShareExpiresAt.After(time.Now()))
+	token := randomUUID()
+	var expires *time.Time
+	nextExtended := false
+	if live {
+		token = *v.ShareToken
+		expires = v.ShareExpiresAt
+		nextExtended = v.ShareExtended
+	}
+	if extended != nil {
+		nextExtended = *extended
+	}
+	if expiresAt.Set {
+		expires = nil
+		if expiresAt.Value != nil && strings.TrimSpace(*expiresAt.Value) != "" {
+			parsed, err := time.Parse(time.RFC3339, *expiresAt.Value)
+			if err != nil {
+				return nil, badRequest("Invalid expiry time")
+			}
+			expires = &parsed
+		}
+	}
+	if expires != nil && !expires.After(time.Now()) {
+		return nil, badRequest("expiresAt must be in the future")
+	}
+	if err := s.Store.ShareView(r.Context(), v.ID, &token, nextExtended, expires); err != nil {
+		return nil, err
+	}
+	return map[string]any{"token": token, "expiresAt": expires}, nil
 }
 
 func (s *Server) getSharedView(w http.ResponseWriter, r *http.Request) error {
@@ -859,11 +1030,32 @@ func (s *Server) listCustomFields(w http.ResponseWriter, r *http.Request) error 
 	if err != nil {
 		return err
 	}
-	fields, err := s.Store.CustomFields(r.Context(), p.ID)
+	fields, err := s.Store.CustomFieldsMaps(r.Context(), p.ID, nil)
 	if err != nil {
 		return err
 	}
+	if fields == nil {
+		fields = []map[string]any{}
+	}
 	return s.ok(w, fields)
+}
+
+func (s *Server) getCustomField(w http.ResponseWriter, r *http.Request) error {
+	p, _, _, err := s.project(r, r.PathValue("projectRef"))
+	if err != nil {
+		return err
+	}
+	id, err := pathInt(r, "fieldId")
+	if err != nil {
+		return err
+	}
+	fields, _ := s.Store.CustomFields(r.Context(), p.ID)
+	for _, f := range fields {
+		if f.ID == id {
+			return s.ok(w, f)
+		}
+	}
+	return notFound("Field not found")
 }
 
 func (s *Server) createCustomField(w http.ResponseWriter, r *http.Request) error {
@@ -956,6 +1148,21 @@ func (s *Server) deleteCustomField(w http.ResponseWriter, r *http.Request) error
 
 // ---------------- dashboards ----------------
 
+func dashboardDTO(d *store.Dashboard) map[string]any {
+	var icon any
+	if d.Icon != nil {
+		icon = *d.Icon
+	}
+	layout := d.Layout
+	if layout == nil {
+		layout = []map[string]any{}
+	}
+	return map[string]any{
+		"id": d.ID, "projectId": d.ProjectID, "name": d.Name, "icon": icon,
+		"layout": layout, "position": d.Position, "createdAt": d.CreatedAt,
+	}
+}
+
 func (s *Server) listDashboards(w http.ResponseWriter, r *http.Request) error {
 	p, _, _, err := s.project(r, r.PathValue("projectRef"))
 	if err != nil {
@@ -965,7 +1172,11 @@ func (s *Server) listDashboards(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	return s.ok(w, dashboards)
+	out := []map[string]any{}
+	for i := range dashboards {
+		out = append(out, dashboardDTO(&dashboards[i]))
+	}
+	return s.ok(w, out)
 }
 
 func (s *Server) createDashboard(w http.ResponseWriter, r *http.Request) error {
@@ -973,18 +1184,25 @@ func (s *Server) createDashboard(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	var in store.Dashboard
+	var in struct {
+		Name   string           `json:"name"`
+		Icon   jsonOpt[string]  `json:"icon"`
+		Layout []map[string]any `json:"layout"`
+	}
 	if err := decodeJSON(r, &in); err != nil {
 		return err
 	}
 	if strings.TrimSpace(in.Name) == "" {
-		in.Name = "Dashboard"
+		return badRequest("A dashboard needs a name")
 	}
-	in.ProjectID = p.ID
-	if err := s.Store.CreateDashboard(r.Context(), &in); err != nil {
+	d := store.Dashboard{ProjectID: p.ID, Name: strings.TrimSpace(in.Name), Layout: in.Layout}
+	if in.Icon.Set {
+		d.Icon = in.Icon.Value
+	}
+	if err := s.Store.CreateDashboard(r.Context(), &d); err != nil {
 		return err
 	}
-	return s.created(w, in)
+	return s.created(w, dashboardDTO(&d))
 }
 
 func (s *Server) resolveDashboard(r *http.Request) (*store.Dashboard, error) {
@@ -1008,7 +1226,12 @@ func (s *Server) getDashboard(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	stats, _ := s.Store.DashboardStats(r.Context(), d.ProjectID)
-	return s.ok(w, map[string]any{"dashboard": d, "data": stats})
+	// The web UI reads the wrapped keys (dashboard, data); the upstream client
+	// contract is the bare Dashboard, so its fields are also at the top level.
+	out := dashboardDTO(d)
+	out["dashboard"] = d
+	out["data"] = stats
+	return s.ok(w, out)
 }
 
 func (s *Server) updateDashboard(w http.ResponseWriter, r *http.Request) error {
@@ -1017,22 +1240,25 @@ func (s *Server) updateDashboard(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	var in struct {
-		Name     *string          `json:"name"`
-		Icon     *string          `json:"icon"`
-		Layout   []map[string]any `json:"layout"`
-		Position *float64         `json:"position"`
+		Name     *string                   `json:"name"`
+		Icon     jsonOpt[string]           `json:"icon"`
+		Layout   jsonOpt[[]map[string]any] `json:"layout"`
+		Position *float64                  `json:"position"`
 	}
 	if err := decodeJSON(r, &in); err != nil {
 		return err
 	}
-	if in.Name != nil && strings.TrimSpace(*in.Name) != "" {
+	if in.Name != nil {
+		if strings.TrimSpace(*in.Name) == "" {
+			return badRequest("A dashboard needs a name")
+		}
 		d.Name = strings.TrimSpace(*in.Name)
 	}
-	if in.Icon != nil {
-		d.Icon = in.Icon
+	if in.Icon.Set {
+		d.Icon = in.Icon.Value
 	}
-	if in.Layout != nil {
-		d.Layout = in.Layout
+	if in.Layout.Set && in.Layout.Value != nil {
+		d.Layout = *in.Layout.Value
 	}
 	if in.Position != nil {
 		d.Position = *in.Position
@@ -1040,7 +1266,7 @@ func (s *Server) updateDashboard(w http.ResponseWriter, r *http.Request) error {
 	if err := s.Store.UpdateDashboard(r.Context(), d); err != nil {
 		return err
 	}
-	return s.ok(w, d)
+	return s.ok(w, dashboardDTO(d))
 }
 
 func (s *Server) deleteDashboard(w http.ResponseWriter, r *http.Request) error {
@@ -1051,7 +1277,8 @@ func (s *Server) deleteDashboard(w http.ResponseWriter, r *http.Request) error {
 	if err := s.Store.DeleteDashboard(r.Context(), d.ID); err != nil {
 		return err
 	}
-	return s.ok(w, map[string]any{"ok": true})
+	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
 func (s *Server) reorderDashboards(w http.ResponseWriter, r *http.Request) error {
@@ -1060,16 +1287,28 @@ func (s *Server) reorderDashboards(w http.ResponseWriter, r *http.Request) error
 		return err
 	}
 	var in struct {
-		IDs []int `json:"ids"`
+		OrderedIDs []int `json:"orderedIds"`
+		IDs        []int `json:"ids"`
 	}
 	if err := decodeJSON(r, &in); err != nil {
 		return err
 	}
-	if err := s.Store.ReorderDashboards(r.Context(), p.ID, in.IDs); err != nil {
+	ids := in.OrderedIDs
+	if len(ids) == 0 {
+		ids = in.IDs
+	}
+	if len(ids) == 0 {
+		return badRequest("orderedIds is required")
+	}
+	if err := s.Store.ReorderDashboards(r.Context(), p.ID, ids); err != nil {
 		return err
 	}
 	dashboards, _ := s.Store.Dashboards(r.Context(), p.ID)
-	return s.ok(w, dashboards)
+	out := []map[string]any{}
+	for i := range dashboards {
+		out = append(out, dashboardDTO(&dashboards[i]))
+	}
+	return s.ok(w, out)
 }
 
 var _ = strconv.Itoa

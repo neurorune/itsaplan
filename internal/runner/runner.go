@@ -81,16 +81,13 @@ func Main(mode string) {
 			w.Run(ctx)
 		}()
 	}
-	if (mode == "all" || mode == "bot") && strings.TrimSpace(cfg.TelegramToken) != "" {
+	if mode == "all" || mode == "bot" {
 		b := bot.New(cfg, st, log)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			b.Run(ctx)
 		}()
-	}
-	if mode == "bot" && strings.TrimSpace(cfg.TelegramToken) == "" {
-		log.Warn("telegram bot disabled: TELEGRAM_BOT_TOKEN is not set; idling")
 	}
 
 	if mode == "worker" || mode == "bot" {

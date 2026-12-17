@@ -46,6 +46,24 @@ func (s *Store) ProjectsForUser(ctx context.Context, workspaceID int, userID str
 	return out, rows.Err()
 }
 
+// ProjectsOfTeam lists a team's projects.
+func (s *Store) ProjectsOfTeam(ctx context.Context, teamID int) ([]Project, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT `+projectCols+` FROM project p WHERE p.team_id=$1 ORDER BY p.id`, teamID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Project{}
+	for rows.Next() {
+		p, err := scanProject(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *p)
+	}
+	return out, rows.Err()
+}
+
 // ProjectByID loads a project.
 func (s *Store) ProjectByID(ctx context.Context, id int) (*Project, error) {
 	return One(s.Pool.QueryRow(ctx, `SELECT `+projectCols+` FROM project p WHERE p.id=$1`, id), scanProject)
@@ -179,6 +197,7 @@ func (s *Store) ProjectMembers(ctx context.Context, projectID int) ([]struct {
 			&u.LastSeenAt, &u.CreatedAt, &u.UpdatedAt, &role, &joined); err != nil {
 			return nil, err
 		}
+		u.Image = AvatarImage(u.ID, u.Image)
 		out = append(out, struct {
 			User
 			MemberRole string

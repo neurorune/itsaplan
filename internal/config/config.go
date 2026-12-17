@@ -27,10 +27,23 @@ type Config struct {
 	StorageDir    string
 	MaxUploadSize int64
 
+	// S3-compatible object storage (RustFS, MinIO, AWS S3). When S3Endpoint and
+	// S3Bucket are set the blob store uses S3 instead of the local disk.
+	S3Endpoint        string
+	S3Bucket          string
+	S3Region          string
+	S3AccessKeyID     string
+	S3SecretAccessKey string
+	S3SessionToken    string
+	S3ForcePathStyle  bool
+
 	EncryptionKey string
 
 	SessionTTL  time.Duration
 	AllowSignup bool
+	// CookieDomain is the Domain attribute of the session cookie. Empty keeps
+	// it host-only; set it when the web app and api are on sibling subdomains.
+	CookieDomain string
 
 	SMTPHost     string
 	SMTPPort     int
@@ -45,6 +58,8 @@ type Config struct {
 	OIDCClientID     string
 	OIDCClientSecret string
 	OIDCName         string
+	OIDCScopes       []string
+	OIDCUsePKCE      bool
 
 	OpenAIBaseURL string
 	OpenAIAPIKey  string
@@ -55,10 +70,21 @@ type Config struct {
 
 	VAPIDPublicKey  string
 	VAPIDPrivateKey string
+	WebPushSubject  string
+
+	// SSRF guard allowlist (exact hostnames).
+	SSRFAllowedHosts []string
 
 	// Worker tuning.
-	WorkerPollInterval time.Duration
-	WorkerConcurrency  int
+	WorkerPollInterval       time.Duration
+	WorkerConcurrency        int
+	WebhookMaxAttempts       int
+	WebhookDisableThreshold  int
+	WebhookLeaseSeconds      int
+	WebhookRetentionDays     int
+	NotificationMaxAttempts  int
+	NotificationLeaseSeconds int
+	ImportPollInterval       time.Duration
 }
 
 func getenv(key, def string) string {
@@ -75,6 +101,32 @@ func getint(key string, def int) int {
 		}
 	}
 	return def
+}
+
+func getenvFirst(keys ...string) string {
+	for _, key := range keys {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func splitList(raw string, def []string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return def
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if v := strings.TrimSpace(part); v != "" {
+			out = append(out, v)
+		}
+	}
+	if len(out) == 0 {
+		return def
+	}
+	return out
 }
 
 func getbool(key string, def bool) bool {
@@ -106,10 +158,19 @@ func Load(mode string) (*Config, error) {
 		StorageDir:    getenv("STORAGE_DIR", "./data/uploads"),
 		MaxUploadSize: int64(getint("MAX_UPLOAD_MB", 50)) << 20,
 
+		S3Endpoint:        strings.TrimRight(getenv("S3_ENDPOINT", ""), "/"),
+		S3Bucket:          getenv("S3_BUCKET", ""),
+		S3Region:          getenv("S3_REGION", "us-east-1"),
+		S3AccessKeyID:     getenv("S3_ACCESS_KEY_ID", ""),
+		S3SecretAccessKey: getenv("S3_SECRET_ACCESS_KEY", ""),
+		S3SessionToken:    getenv("S3_SESSION_TOKEN", ""),
+		S3ForcePathStyle:  getbool("S3_FORCE_PATH_STYLE", true),
+
 		EncryptionKey: getenv("APP_ENCRYPTION_KEY", ""),
 
-		SessionTTL:  time.Duration(getint("SESSION_TTL_HOURS", 720)) * time.Hour,
-		AllowSignup: getbool("ALLOW_SIGNUP", true),
+		SessionTTL:   time.Duration(getint("SESSION_TTL_HOURS", 720)) * time.Hour,
+		AllowSignup:  getbool("ALLOW_SIGNUP", true),
+		CookieDomain: getenv("COOKIE_DOMAIN", ""),
 
 		SMTPHost:     getenv("SMTP_HOST", ""),
 		SMTPPort:     getint("SMTP_PORT", 587),
@@ -120,10 +181,12 @@ func Load(mode string) (*Config, error) {
 
 		TelegramToken: getenv("TELEGRAM_BOT_TOKEN", ""),
 
-		OIDCIssuer:       getenv("OIDC_ISSUER", ""),
+		OIDCIssuer:       strings.TrimRight(getenvFirst("OIDC_ISSUER", "OIDC_DISCOVERY_URL"), "/"),
 		OIDCClientID:     getenv("OIDC_CLIENT_ID", ""),
 		OIDCClientSecret: getenv("OIDC_CLIENT_SECRET", ""),
 		OIDCName:         getenv("OIDC_NAME", "Single sign-on"),
+		OIDCScopes:       splitList(getenv("OIDC_SCOPES", ""), []string{"openid", "profile", "email"}),
+		OIDCUsePKCE:      getbool("OIDC_PKCE", true),
 
 		OpenAIBaseURL: getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"),
 		OpenAIAPIKey:  getenv("OPENAI_API_KEY", ""),
@@ -132,11 +195,22 @@ func Load(mode string) (*Config, error) {
 		GitHubToken: getenv("GITHUB_TOKEN", ""),
 		LogLevel:    getenv("LOG_LEVEL", "info"),
 
-		VAPIDPublicKey:  getenv("VAPID_PUBLIC_KEY", ""),
-		VAPIDPrivateKey: getenv("VAPID_PRIVATE_KEY", ""),
+		VAPIDPublicKey:  getenvFirst("VAPID_PUBLIC_KEY", "WEB_PUSH_VAPID_PUBLIC_KEY"),
+		VAPIDPrivateKey: getenvFirst("VAPID_PRIVATE_KEY", "WEB_PUSH_VAPID_PRIVATE_KEY"),
+		WebPushSubject:  getenv("WEB_PUSH_SUBJECT", "mailto:admin@localhost"),
+
+		SSRFAllowedHosts: splitList(getenv("SSRF_ALLOWED_HOSTS", ""), nil),
 
 		WorkerPollInterval: time.Duration(getint("WORKER_POLL_MS", 2000)) * time.Millisecond,
 		WorkerConcurrency:  getint("WORKER_CONCURRENCY", 4),
+
+		WebhookMaxAttempts:       getint("WEBHOOK_MAX_ATTEMPTS", 8),
+		WebhookDisableThreshold:  getint("WEBHOOK_DISABLE_THRESHOLD", 20),
+		WebhookLeaseSeconds:      getint("WEBHOOK_LEASE_SECONDS", 120),
+		WebhookRetentionDays:     getint("WEBHOOK_CLEANUP_DAYS", 30),
+		NotificationMaxAttempts:  getint("NOTIFICATION_MAX_ATTEMPTS", 5),
+		NotificationLeaseSeconds: getint("NOTIFICATION_LEASE_SECONDS", 120),
+		ImportPollInterval:       time.Duration(getint("IMPORT_POLL_MS", 3000)) * time.Millisecond,
 	}
 	return c, nil
 }
@@ -148,6 +222,15 @@ func (c *Config) Validate() error {
 	}
 	if len(c.EncryptionKey) != 0 && len(c.EncryptionKey) != 32 && len(c.EncryptionKey) != 44 {
 		return fmt.Errorf("APP_ENCRYPTION_KEY must be 32 bytes (raw or base64, 44 chars)")
+	}
+	if (c.VAPIDPublicKey == "") != (c.VAPIDPrivateKey == "") {
+		return fmt.Errorf("set both VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY, or neither")
+	}
+	if c.S3Endpoint != "" && c.S3Bucket == "" {
+		return fmt.Errorf("S3_ENDPOINT requires S3_BUCKET")
+	}
+	if (c.S3AccessKeyID == "") != (c.S3SecretAccessKey == "") {
+		return fmt.Errorf("set both S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY, or neither")
 	}
 	switch c.Mode {
 	case "all", "api", "worker", "bot", "web", "migrate":

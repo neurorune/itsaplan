@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -25,6 +26,7 @@ func (s *Server) registerWorkspaces(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /teams/{teamId}", s.h(s.updateTeam))
 	mux.HandleFunc("DELETE /teams/{teamId}", s.h(s.deleteTeam))
 	mux.HandleFunc("GET /teams/{teamId}/members", s.h(s.listTeamMembers))
+	mux.HandleFunc("GET /teams/{teamId}/members/candidates", s.h(s.teamMemberCandidates))
 	mux.HandleFunc("POST /teams/{teamId}/members", s.h(s.addTeamMember))
 	mux.HandleFunc("PATCH /teams/{teamId}/members/{userId}", s.h(s.updateTeamMember))
 	mux.HandleFunc("DELETE /teams/{teamId}/members/{userId}", s.h(s.removeTeamMember))
@@ -34,6 +36,7 @@ func (s *Server) registerWorkspaces(mux *http.ServeMux) {
 	mux.HandleFunc("GET /teams/{teamId}/notification-settings", s.h(s.getNotificationSettings))
 	mux.HandleFunc("PUT /teams/{teamId}/notification-settings", s.h(s.updateNotificationSettings))
 	mux.HandleFunc("GET /workspaces/{workspaceId}/members", s.h(s.listWorkspaceMembers))
+	mux.HandleFunc("GET /workspaces/{workspaceId}/teams", s.h(s.listWorkspaceTeams))
 }
 
 // workspaceRef resolves {workspaceId} which may be an id or a slug.
@@ -54,7 +57,11 @@ func (s *Server) listWorkspaces(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	return s.ok(w, ws)
+	out := make([]map[string]any, 0, len(ws))
+	for i := range ws {
+		out = append(out, s.Store.WorkspaceSummaryMap(r.Context(), &ws[i], u.ID))
+	}
+	return s.ok(w, out)
 }
 
 func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) error {
@@ -112,11 +119,23 @@ func (s *Server) getWorkspace(w http.ResponseWriter, r *http.Request) error {
 	if !s.canAccessWorkspace(r, u, ws) {
 		return notFound("Workspace not found")
 	}
-	all := s.Store.IsWorkspaceManager(r.Context(), ws.ID, u.ID)
-	teams, _ := s.Store.Teams(r.Context(), ws.ID, u.ID, all)
-	projects, _ := s.Store.ProjectsForUser(r.Context(), ws.ID, u.ID, all)
-	return s.ok(w, map[string]any{"workspace": ws, "teams": teams, "projects": projects,
-		"canManage": all})
+	m := s.Store.WorkspaceSummaryMap(r.Context(), ws, u.ID)
+	m["teamCreation"] = ws.TeamCreation
+	m["joinRequestResponders"] = ws.JoinRequestResponders
+	if m["joinRequestResponders"] == "" {
+		m["joinRequestResponders"] = "owner"
+	}
+	m["maxConcurrentRuns"] = ws.MaxConcurrentRuns
+	m["maxConcurrentRunsCap"] = 0
+	m["sharingAvailable"] = true
+	m["sharingEnabled"] = ws.SharingEnabled
+	m["sharingTeamsOnly"] = ws.SharingTeamsOnly
+	m["sharingTeams"] = []any{}
+	m["deletion"] = "allowed"
+	m["pageCount"] = 0
+	m["privatePageCount"] = 0
+	m["managerCount"] = 1
+	return s.ok(w, m)
 }
 
 func (s *Server) updateWorkspace(w http.ResponseWriter, r *http.Request) error {
@@ -132,13 +151,15 @@ func (s *Server) updateWorkspace(w http.ResponseWriter, r *http.Request) error {
 		return forbidden("Only workspace admins can change these settings")
 	}
 	var in struct {
-		Name             *string `json:"name"`
-		Slug             *string `json:"slug"`
-		Color            *string `json:"color"`
-		TeamCreation     *string `json:"teamCreation"`
-		MaxConcurrent    *int    `json:"maxConcurrentRuns"`
-		SharingEnabled   *bool   `json:"sharingEnabled"`
-		SharingTeamsOnly *bool   `json:"sharingTeamsOnly"`
+		Name                    *string   `json:"name"`
+		Slug                    *string   `json:"slug"`
+		Color                   *string   `json:"color"`
+		TeamCreation            *string   `json:"teamCreation"`
+		MaxConcurrent           *int      `json:"maxConcurrentRuns"`
+		SharingEnabled          *bool     `json:"sharingEnabled"`
+		SharingTeamsOnly        *bool     `json:"sharingTeamsOnly"`
+		JoinRequestResponders   *string   `json:"joinRequestResponders"`
+		JoinRequestResponderIDs *[]string `json:"joinRequestResponderIds"`
 	}
 	if err := decodeJSON(r, &in); err != nil {
 		return err
@@ -164,8 +185,29 @@ func (s *Server) updateWorkspace(w http.ResponseWriter, r *http.Request) error {
 	if in.SharingTeamsOnly != nil {
 		ws.SharingTeamsOnly = *in.SharingTeamsOnly
 	}
+	if in.JoinRequestResponders != nil {
+		switch *in.JoinRequestResponders {
+		case "owner", "managers", "chosen":
+			ws.JoinRequestResponders = *in.JoinRequestResponders
+		default:
+			return badRequest("Pick who answers requests to join")
+		}
+	}
 	if err := s.Store.UpdateWorkspace(r.Context(), ws); err != nil {
 		return err
+	}
+	if in.JoinRequestResponders != nil || in.JoinRequestResponderIDs != nil {
+		chosen := []string{}
+		if in.JoinRequestResponderIDs != nil {
+			chosen = *in.JoinRequestResponderIDs
+		}
+		mode := ws.JoinRequestResponders
+		if mode == "" {
+			mode = "owner"
+		}
+		if err := s.Store.SetJoinRequestResponders(r.Context(), ws.ID, mode, chosen); err != nil {
+			return err
+		}
 	}
 	return s.ok(w, ws)
 }
@@ -196,7 +238,7 @@ func (s *Server) listManagers(w http.ResponseWriter, r *http.Request) error {
 	if _, err := s.requireUser(r); err != nil {
 		return err
 	}
-	managers, err := s.Store.WorkspaceManagers(r.Context(), ws.ID)
+	managers, err := s.Store.WorkspaceManagersFull(r.Context(), ws.ID)
 	if err != nil {
 		return err
 	}
@@ -236,7 +278,11 @@ func (s *Server) addManager(w http.ResponseWriter, r *http.Request) error {
 	if err := s.Store.AddWorkspaceManager(r.Context(), ws.ID, target, "admin"); err != nil {
 		return err
 	}
-	return s.ok(w, map[string]any{"ok": true})
+	managers, err := s.Store.WorkspaceManagersFull(r.Context(), ws.ID)
+	if err != nil {
+		return err
+	}
+	return s.ok(w, managers)
 }
 
 func (s *Server) removeManager(w http.ResponseWriter, r *http.Request) error {
@@ -279,8 +325,49 @@ func (s *Server) listWorkspaceMembers(w http.ResponseWriter, r *http.Request) er
 				continue
 			}
 			seen[m.User.ID] = true
-			out = append(out, map[string]any{"user": m.User, "role": m.MemberRole})
+			role := m.MemberRole
+			if role == "admin" {
+				role = "owner"
+			}
+			if m.User.IsAgent {
+				role = "agent"
+			}
+			user := m.User
+			user.Image = store.AvatarImage(user.ID, user.Image)
+			out = append(out, map[string]any{"user": user, "role": role})
 		}
+	}
+	return s.ok(w, out)
+}
+
+// listWorkspaceTeams lists the teams of one workspace, using the same web
+// shape as GET /teams.
+func (s *Server) listWorkspaceTeams(w http.ResponseWriter, r *http.Request) error {
+	u, err := s.requireUser(r)
+	if err != nil {
+		return err
+	}
+	ws, err := s.workspaceRef(r)
+	if err != nil {
+		return notFound("Workspace not found")
+	}
+	if !s.canAccessWorkspace(r, u, ws) {
+		return notFound("Workspace not found")
+	}
+	all := s.Store.IsWorkspaceManager(r.Context(), ws.ID, u.ID)
+	teams, err := s.Store.Teams(r.Context(), ws.ID, u.ID, all)
+	if err != nil {
+		return err
+	}
+	out := make([]map[string]any, 0, len(teams))
+	for i := range teams {
+		m, err := s.Store.TeamResponseMap(r.Context(), teams[i].ID, u.ID)
+		if err != nil {
+			return err
+		}
+		m["permissions"] = webFullPermissions()
+		m["leads"] = s.teamLeads(r, teams[i].ID)
+		out = append(out, m)
 	}
 	return s.ok(w, out)
 }
@@ -301,7 +388,52 @@ func (s *Server) listTeams(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	return s.ok(w, teams)
+	out := make([]map[string]any, 0, len(teams))
+	for i := range teams {
+		m, err := s.Store.TeamResponseMap(r.Context(), teams[i].ID, u.ID)
+		if err != nil {
+			return err
+		}
+		m["permissions"] = webFullPermissions()
+		m["leads"] = s.teamLeads(r, teams[i].ID)
+		out = append(out, m)
+	}
+	return s.ok(w, out)
+}
+
+// teamLeads lists the people who run a team, owners first. Agents are left out:
+// their standing grants nothing.
+func (s *Server) teamLeads(r *http.Request, teamID int) []map[string]any {
+	leads := []map[string]any{}
+	members, err := s.Store.TeamMembers(r.Context(), teamID)
+	if err != nil {
+		return leads
+	}
+	for _, member := range members {
+		if member.User.IsAgent {
+			continue
+		}
+		role := member.MemberRole
+		if role == "admin" {
+			role = "owner"
+		}
+		if role != "owner" && role != "manager" {
+			continue
+		}
+		leads = append(leads, map[string]any{
+			"userId": member.User.ID, "name": member.User.Name, "email": member.User.Email,
+			"image": member.User.Image, "role": role,
+		})
+	}
+	sort.SliceStable(leads, func(i, j int) bool {
+		oi := leads[i]["role"] == "owner"
+		oj := leads[j]["role"] == "owner"
+		if oi != oj {
+			return oi
+		}
+		return leads[i]["name"].(string) < leads[j]["name"].(string)
+	})
+	return leads
 }
 
 func (s *Server) createTeam(w http.ResponseWriter, r *http.Request) error {
@@ -312,6 +444,11 @@ func (s *Server) createTeam(w http.ResponseWriter, r *http.Request) error {
 	ws, err := s.workspace(r)
 	if err != nil {
 		return err
+	}
+	// Upstream requires a role in the workspace (manager or a member of one of
+	// its teams) before a team can be created in it.
+	if !s.canAccessWorkspace(r, u, ws) {
+		return forbidden("You may not create a team in this workspace")
 	}
 	if ws.TeamCreation == "admins" && !s.Store.IsWorkspaceManager(r.Context(), ws.ID, u.ID) {
 		return forbidden("Only workspace admins can create teams")
@@ -349,11 +486,15 @@ func (s *Server) getTeam(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	projects, _ := s.Store.TeamProjects(r.Context(), t.ID)
-	members, _ := s.Store.TeamMembers(r.Context(), t.ID)
-	agents, _ := s.Store.Agents(r.Context(), t.ID)
-	return s.ok(w, map[string]any{"team": t, "workspace": ws, "projects": projects, "members": members,
-		"agents": agents, "canManage": s.canManageTeam(r, u, t)})
+	m, err := s.Store.TeamResponseMap(r.Context(), t.ID, u.ID)
+	if err != nil {
+		return err
+	}
+	m["permissions"] = webFullPermissions()
+	m["leads"] = s.teamLeads(r, t.ID)
+	m["workspace"] = ws
+	m["canManage"] = s.canManageTeam(r, u, t)
+	return s.ok(w, m)
 }
 
 func (s *Server) updateTeam(w http.ResponseWriter, r *http.Request) error {
@@ -424,12 +565,70 @@ func (s *Server) listTeamMembers(w http.ResponseWriter, r *http.Request) error {
 	if _, _, err := s.team(r, id); err != nil {
 		return err
 	}
-	members, err := s.Store.TeamMembers(r.Context(), id)
+	page := queryInt(r, "page", 1)
+	pageSize := queryInt(r, "pageSize", 50)
+	search := strings.TrimSpace(r.URL.Query().Get("search"))
+	kind := r.URL.Query().Get("kind")
+	items, total, err := s.Store.TeamMembersPage(r.Context(), id, search, kind, pageSize, (page-1)*pageSize)
 	if err != nil {
 		return err
 	}
-	return s.ok(w, members)
+	if items == nil {
+		items = []map[string]any{}
+	}
+	return s.ok(w, webPage(items, total, page, pageSize))
 }
+
+// teamMemberCandidates lists people who are not on the team yet, as the add
+// member dialog shows them.
+func (s *Server) teamMemberCandidates(w http.ResponseWriter, r *http.Request) error {
+	id, err := pathInt(r, "teamId")
+	if err != nil {
+		return err
+	}
+	if _, err := s.requireUser(r); err != nil {
+		return err
+	}
+	t, _, err := s.team(r, id)
+	if err != nil {
+		return err
+	}
+	members, _ := s.Store.TeamMembers(r.Context(), t.ID)
+	already := map[string]bool{}
+	for _, m := range members {
+		already[m.User.ID] = true
+	}
+	users, _ := s.Store.ListUsers(r.Context())
+	out := []map[string]any{}
+	for _, u := range users {
+		if already[u.ID] {
+			continue
+		}
+		out = append(out, map[string]any{
+			"userId": u.ID, "name": u.Name, "email": u.Email, "username": u.Username,
+			"image": store.AvatarImage(u.ID, u.Image), "isAgent": u.IsAgent,
+		})
+	}
+	return s.ok(w, out)
+}
+
+// normalizeTeamRole maps the web's team ranks onto the stored ones. The old
+// 'admin' rank is the owner.
+func normalizeTeamRole(raw string) (string, bool) {
+	switch raw {
+	case "", "member":
+		return "member", true
+	case "manager":
+		return "manager", true
+	case "owner", "admin":
+		return "owner", true
+	}
+	return "", false
+}
+
+// teamRoleIsOwner reports whether a stored team_member.role is the owner rank.
+// Rows created before the rank was renamed still say 'admin'.
+func teamRoleIsOwner(role string) bool { return role == "owner" || role == "admin" }
 
 func (s *Server) addTeamMember(w http.ResponseWriter, r *http.Request) error {
 	id, err := pathInt(r, "teamId")
@@ -466,14 +665,42 @@ func (s *Server) addTeamMember(w http.ResponseWriter, r *http.Request) error {
 	if target == "" {
 		return badRequest("Choose a person to add")
 	}
-	role := in.Role
-	if role != "admin" && role != "member" {
+	role, ok := normalizeTeamRole(in.Role)
+	if !ok {
 		role = "member"
+	}
+	if role == "owner" && !s.canGrantTeamOwner(r, u, t) {
+		return forbidden("Only a team owner can grant the owner rank")
 	}
 	if err := s.Store.AddTeamMember(r.Context(), t.ID, target, role); err != nil {
 		return err
 	}
 	return s.ok(w, map[string]any{"ok": true})
+}
+
+// canGrantTeamOwner reports whether the caller may hand out or take away the
+// owner rank: a workspace manager or an owner of the team itself, as upstream.
+func (s *Server) canGrantTeamOwner(r *http.Request, u *store.User, t *store.Team) bool {
+	if s.Store.IsWorkspaceManager(r.Context(), t.WorkspaceID, u.ID) {
+		return true
+	}
+	return teamRoleIsOwner(s.Store.TeamRole(r.Context(), t.ID, u.ID))
+}
+
+// teamOwnerCount counts a team's owners. A team keeps at least one: without
+// one nobody could rename it or hand the rank out again.
+func (s *Server) teamOwnerCount(r *http.Request, teamID int) int {
+	members, err := s.Store.TeamMembers(r.Context(), teamID)
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, m := range members {
+		if teamRoleIsOwner(m.MemberRole) {
+			n++
+		}
+	}
+	return n
 }
 
 func (s *Server) updateTeamMember(w http.ResponseWriter, r *http.Request) error {
@@ -498,10 +725,22 @@ func (s *Server) updateTeamMember(w http.ResponseWriter, r *http.Request) error 
 	if err := decodeJSON(r, &in); err != nil {
 		return err
 	}
-	if in.Role != "admin" && in.Role != "member" {
-		return badRequest("Role must be admin or member")
+	role, ok := normalizeTeamRole(in.Role)
+	if !ok {
+		return badRequest("Role must be owner, manager or member")
 	}
-	return s.ok(w, map[string]any{"ok": s.Store.UpdateTeamMember(r.Context(), t.ID, r.PathValue("userId"), in.Role) == nil})
+	target := r.PathValue("userId")
+	if target == u.ID {
+		return statusErr(http.StatusConflict, "You cannot change your own rank")
+	}
+	current := s.Store.TeamRole(r.Context(), t.ID, target)
+	if (role == "owner" || teamRoleIsOwner(current)) && !s.canGrantTeamOwner(r, u, t) {
+		return forbidden("Only a team owner can grant or take the owner rank")
+	}
+	if teamRoleIsOwner(current) && role != "owner" && s.teamOwnerCount(r, t.ID) <= 1 {
+		return statusErr(http.StatusConflict, "A team must keep at least one owner")
+	}
+	return s.ok(w, map[string]any{"ok": s.Store.UpdateTeamMember(r.Context(), t.ID, target, role) == nil})
 }
 
 func (s *Server) removeTeamMember(w http.ResponseWriter, r *http.Request) error {
@@ -521,6 +760,9 @@ func (s *Server) removeTeamMember(w http.ResponseWriter, r *http.Request) error 
 	if target != u.ID && !s.canManageTeam(r, u, t) {
 		return forbidden("Only team admins can remove members")
 	}
+	if teamRoleIsOwner(s.Store.TeamRole(r.Context(), t.ID, target)) && s.teamOwnerCount(r, t.ID) <= 1 {
+		return statusErr(http.StatusConflict, "A team must keep at least one owner")
+	}
 	if err := s.Store.RemoveTeamMember(r.Context(), t.ID, target); err != nil {
 		return err
 	}
@@ -538,6 +780,9 @@ func (s *Server) leaveTeam(w http.ResponseWriter, r *http.Request) error {
 	}
 	if _, _, err := s.team(r, id); err != nil {
 		return err
+	}
+	if teamRoleIsOwner(s.Store.TeamRole(r.Context(), id, u.ID)) && s.teamOwnerCount(r, id) <= 1 {
+		return statusErr(http.StatusConflict, "The last owner cannot leave the team")
 	}
 	if err := s.Store.RemoveTeamMember(r.Context(), id, u.ID); err != nil {
 		return err
@@ -623,6 +868,60 @@ func projectKeyFromName(name string) string {
 	return b.String()
 }
 
+func notificationSettingsDTO(saved map[string]any) map[string]any {
+	str := func(m map[string]any, k string) string {
+		if v, ok := m[k].(string); ok {
+			return v
+		}
+		return ""
+	}
+	boolv := func(m map[string]any, k string) bool {
+		if v, ok := m[k].(bool); ok {
+			return v
+		}
+		return false
+	}
+	numOrNil := func(m map[string]any, k string) any {
+		if v, ok := m[k]; ok && v != nil {
+			return v
+		}
+		return nil
+	}
+	section := func(k string) map[string]any {
+		if v, ok := saved[k].(map[string]any); ok {
+			return v
+		}
+		return map[string]any{}
+	}
+	sys := section("system")
+	smtp := section("smtp")
+	resend := section("resend")
+	telegram := section("telegram")
+	enc := str(smtp, "encryption")
+	if enc != "none" && enc != "ssl" && enc != "tls" {
+		enc = "none"
+	}
+	out := map[string]any{
+		"system":          map[string]any{"enabled": boolv(sys, "enabled")},
+		"systemAvailable": false,
+		"smtp": map[string]any{
+			"enabled": boolv(smtp, "enabled"), "host": str(smtp, "host"),
+			"port": numOrNil(smtp, "port"), "encryption": enc,
+			"username": str(smtp, "username"), "hasPassword": str(smtp, "password") != "",
+			"timeout": numOrNil(smtp, "timeout"),
+		},
+		"resend": map[string]any{"enabled": boolv(resend, "enabled"), "hasApiKey": str(resend, "apiKey") != ""},
+		"from":   str(saved, "from"),
+		"telegram": map[string]any{
+			"enabled": boolv(telegram, "enabled"), "hasBotToken": str(telegram, "botToken") != "",
+		},
+	}
+	if cfg, ok := saved["_systemAvailable"].(bool); ok {
+		out["systemAvailable"] = cfg
+	}
+	return out
+}
+
 func (s *Server) getNotificationSettings(w http.ResponseWriter, r *http.Request) error {
 	id, err := pathInt(r, "teamId")
 	if err != nil {
@@ -632,7 +931,7 @@ func (s *Server) getNotificationSettings(w http.ResponseWriter, r *http.Request)
 		return err
 	}
 	settings, _ := s.Store.TeamNotificationSettings(r.Context(), id)
-	return s.ok(w, settings)
+	return s.ok(w, notificationSettingsDTO(settings))
 }
 
 func (s *Server) updateNotificationSettings(w http.ResponseWriter, r *http.Request) error {
@@ -655,8 +954,63 @@ func (s *Server) updateNotificationSettings(w http.ResponseWriter, r *http.Reque
 	if err := decodeJSON(r, &in); err != nil {
 		return err
 	}
-	if err := s.Store.SetSetting(r.Context(), "team-notify:"+strconv.Itoa(id), in); err != nil {
+	saved, _ := s.Store.TeamNotificationSettings(r.Context(), id)
+	if saved == nil {
+		saved = map[string]any{}
+	}
+	mergeSection := func(key string, mergeSecrets ...string) {
+		nv, ok := in[key].(map[string]any)
+		if !ok {
+			return
+		}
+		cur, _ := saved[key].(map[string]any)
+		if cur == nil {
+			cur = map[string]any{}
+		}
+		for k, v := range nv {
+			isSecret := false
+			for _, sec := range mergeSecrets {
+				if k == sec {
+					isSecret = true
+				}
+			}
+			if isSecret {
+				if sv, ok := v.(string); !ok || sv == "" {
+					continue
+				}
+			}
+			cur[k] = v
+		}
+		saved[key] = cur
+	}
+	mergeSection("system")
+	mergeSection("smtp", "password")
+	mergeSection("resend", "apiKey")
+	mergeSection("telegram", "botToken")
+	if v, ok := in["from"].(string); ok {
+		saved["from"] = strings.TrimSpace(v)
+	}
+	if smtp, ok := saved["smtp"].(map[string]any); ok {
+		if enabled, _ := smtp["enabled"].(bool); enabled {
+			if host, _ := smtp["host"].(string); strings.TrimSpace(host) == "" {
+				return badRequest("SMTP host is required")
+			}
+			username, _ := smtp["username"].(string)
+			password, _ := smtp["password"].(string)
+			if username != "" && password == "" {
+				return badRequest("SMTP password is required for this username")
+			}
+		}
+	}
+	if resend, ok := saved["resend"].(map[string]any); ok {
+		if enabled, _ := resend["enabled"].(bool); enabled {
+			if key, _ := resend["apiKey"].(string); key == "" {
+				return badRequest("A Resend API key is required")
+			}
+		}
+	}
+	if err := s.Store.SetSetting(r.Context(), "team-notify:"+strconv.Itoa(id), saved); err != nil {
 		return err
 	}
-	return s.ok(w, in)
+	return s.ok(w, notificationSettingsDTO(saved))
 }

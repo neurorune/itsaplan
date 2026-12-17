@@ -5,12 +5,12 @@ import (
 	"time"
 )
 
-const wsCols = `id,name,slug,color,team_creation,max_concurrent_runs,sharing_enabled,sharing_teams_only,inherited,created_at`
+const wsCols = `id,name,slug,color,team_creation,max_concurrent_runs,sharing_enabled,sharing_teams_only,join_request_responders,inherited,created_at`
 
 func scanWS(row Scanner) (*Workspace, error) {
 	var w Workspace
 	err := row.Scan(&w.ID, &w.Name, &w.Slug, &w.Color, &w.TeamCreation, &w.MaxConcurrentRuns,
-		&w.SharingEnabled, &w.SharingTeamsOnly, &w.Inherited, &w.CreatedAt)
+		&w.SharingEnabled, &w.SharingTeamsOnly, &w.JoinRequestResponders, &w.Inherited, &w.CreatedAt)
 	return &w, err
 }
 
@@ -21,10 +21,13 @@ func (s *Store) Workspaces(ctx context.Context, userID string, all bool) ([]Work
 	if all {
 		rows, err = s.Pool.Query(ctx, `SELECT `+wsCols+` FROM workspace ORDER BY id`)
 	} else {
+		// A person sees the workspaces they manage and those holding a team of
+		// theirs, as upstream listWorkspaces does.
 		rows, err = s.Pool.Query(ctx, `
 			SELECT `+prefixed("w", wsCols)+` FROM workspace w
 			WHERE EXISTS (SELECT 1 FROM workspace_manager m WHERE m.workspace_id=w.id AND m.user_id=$1)
-			ORDER BY w.id`, userID)
+			   OR EXISTS (SELECT 1 FROM team t JOIN team_member tm ON tm.team_id=t.id WHERE t.workspace_id=w.id AND tm.user_id=$1)
+			ORDER BY w.name, w.id`, userID)
 	}
 	if err != nil {
 		return nil, err
@@ -119,6 +122,7 @@ func (s *Store) WorkspaceManagers(ctx context.Context, workspaceID int) ([]struc
 		if err != nil {
 			return nil, err
 		}
+		u.Image = AvatarImage(u.ID, u.Image)
 		out = append(out, struct {
 			User
 			ManagerRole string
@@ -249,6 +253,7 @@ func (s *Store) TeamMembers(ctx context.Context, teamID int) ([]struct {
 		if err != nil {
 			return nil, err
 		}
+		u.Image = AvatarImage(u.ID, u.Image)
 		out = append(out, struct {
 			User
 			MemberRole string

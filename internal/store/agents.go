@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"strings"
 	"time"
 )
 
@@ -89,8 +90,10 @@ func (s *Store) ClearNotifications(ctx context.Context, userID string) error {
 
 // CreateNotification inserts an inbox item.
 func (s *Store) CreateNotification(ctx context.Context, userID string, projectID *int, issueID *int, typ string, actor *User) error {
-	_, err := s.Pool.Exec(ctx, `INSERT INTO notification(user_id,project_id,issue_id,type,actor_user_id,actor_name)
-		VALUES($1,$2,$3,$4,$5,$6)`, userID, NullInt(projectID), NullInt(issueID), typ, NullStr(&actor.ID), actor.Name)
+	typ = normalizeNotificationType(typ)
+	_, err := s.Pool.Exec(ctx, `INSERT INTO notification(user_id,project_id,workspace_id,issue_id,type,actor_user_id,actor_name)
+		VALUES($1,$2,(SELECT t.workspace_id FROM project p JOIN team t ON t.id=p.team_id WHERE p.id=$2),$3,$4,$5,$6)`,
+		userID, NullInt(projectID), NullInt(issueID), typ, NullStr(&actor.ID), actor.Name)
 	return err
 }
 
@@ -269,6 +272,7 @@ func scanAgent(row Scanner) (*Agent, error) {
 	}
 	a.Tools = []string{}
 	DecodeJSON(tools, &a.Tools)
+	a.Image = AvatarImage(a.UserID, a.Image)
 	return &a, nil
 }
 
@@ -364,16 +368,25 @@ func (s *Store) DeleteAgent(ctx context.Context, id int) error {
 
 const runSelect = `SELECT r.id,r.agent_id,r.project_id,r.issue_id,r.schedule_id,r.trigger,r.prompt,r.thread_id,
 r.status,r.attempts,r.claimed_by,r.last_error,r.output,r.input_tokens,r.output_tokens,r.started_at,r.finished_at,r.created_at,
-u.name,a.username, i.title, p.key||'-'||i.sequence_number
-FROM agent_run r JOIN ai_agent a ON a.id=r.agent_id JOIN project p ON p.id=r.project_id JOIN "user" u ON u.id=a.user_id
-LEFT JOIN issue i ON i.id=r.issue_id`
+u.name,a.username,i.title,p.key||'-'||i.sequence_number,
+r.scheduled_for,r.requested_by_user_id,r.started_by_user_id,r.parent_run_id,r.root_run_id,r.document_id,
+r.next_attempt_at,r.execution_started_at,a.kind,u.image,i.sequence_number,p.key,
+COALESCE(t.slug, t.id::text),s.name,d.title
+FROM agent_run r JOIN ai_agent a ON a.id=r.agent_id JOIN project p ON p.id=r.project_id
+JOIN "user" u ON u.id=a.user_id JOIN team t ON t.id=p.team_id
+LEFT JOIN issue i ON i.id=r.issue_id
+LEFT JOIN agent_schedule s ON s.id=r.schedule_id
+LEFT JOIN project_document d ON d.id=r.document_id`
 
 func scanRun(row Scanner) (*AgentRun, error) {
 	var r AgentRun
 	var agentName, agentUsername string
 	err := row.Scan(&r.ID, &r.AgentID, &r.ProjectID, &r.IssueID, &r.ScheduleID, &r.Trigger, &r.Prompt, &r.ThreadID,
 		&r.Status, &r.Attempts, &r.ClaimedBy, &r.LastError, &r.Output, &r.InputTokens, &r.OutputTokens, &r.StartedAt,
-		&r.FinishedAt, &r.CreatedAt, &agentName, &agentUsername, &r.IssueTitle, &r.IssueKey)
+		&r.FinishedAt, &r.CreatedAt, &agentName, &agentUsername, &r.IssueTitle, &r.IssueKey,
+		&r.ScheduledFor, &r.RequestedBy, &r.StartedByUserID, &r.ParentRunID, &r.RootRunID, &r.DocumentID,
+		&r.NextAttemptAt, &r.ExecutionStartedAt, &r.AgentKind, &r.AgentImage, &r.IssueSequence, &r.ProjectKey,
+		&r.TeamRef, &r.ScheduleName, &r.DocumentTitle)
 	if err != nil {
 		return nil, err
 	}
@@ -507,18 +520,28 @@ func (s *Store) RunTrace(ctx context.Context, runID, attempt int) (map[string]an
 
 // Schedules lists schedules for a project or agent.
 func (s *Store) Schedules(ctx context.Context, projectID, agentID int) ([]AgentSchedule, error) {
-	q := `SELECT id,agent_id,project_id,name,prompt,type,cron,timezone,status,next_run_at,column_id,delay_sec,options,last_run_at,created_at
-		FROM agent_schedule WHERE 1=1`
+	q := `SELECT sc.id,sc.agent_id,sc.project_id,sc.name,sc.prompt,sc.type,sc.cron,sc.timezone,sc.status,
+		sc.next_run_at,sc.column_id,sc.delay_sec,sc.options,sc.last_run_at,sc.created_at,sc.updated_at,
+		u.name,u.image,a.kind,a.runner_scope,a.owner_user_id,
+		(SELECT CASE WHEN r.status IN ('queued','running') THEN 'pending'
+				WHEN r.status IN ('completed','succeeded','success') THEN 'success'
+				WHEN r.status IN ('canceled','cancelled') THEN 'canceled' ELSE r.status END
+			FROM agent_run r WHERE r.schedule_id=sc.id ORDER BY r.id DESC LIMIT 1),
+		(SELECT count(*) FROM agent_run r WHERE r.schedule_id=sc.id AND r.status='queued')
+		FROM agent_schedule sc
+		JOIN ai_agent a ON a.id=sc.agent_id
+		JOIN "user" u ON u.id=a.user_id
+		WHERE 1=1`
 	args := []any{}
 	if projectID > 0 {
 		args = append(args, projectID)
-		q += ` AND project_id=$` + itoa(len(args))
+		q += ` AND sc.project_id=$` + itoa(len(args))
 	}
 	if agentID > 0 {
 		args = append(args, agentID)
-		q += ` AND agent_id=$` + itoa(len(args))
+		q += ` AND sc.agent_id=$` + itoa(len(args))
 	}
-	q += ` ORDER BY id DESC`
+	q += ` ORDER BY sc.id DESC`
 	rows, err := s.Pool.Query(ctx, q, args...)
 	if err != nil {
 		return nil, err
@@ -529,7 +552,9 @@ func (s *Store) Schedules(ctx context.Context, projectID, agentID int) ([]AgentS
 		var sc AgentSchedule
 		var options []byte
 		if err := rows.Scan(&sc.ID, &sc.AgentID, &sc.ProjectID, &sc.Name, &sc.Prompt, &sc.Type, &sc.Cron, &sc.Timezone,
-			&sc.Status, &sc.NextRunAt, &sc.ColumnID, &sc.DelaySec, &options, &sc.LastRunAt, &sc.CreatedAt); err != nil {
+			&sc.Status, &sc.NextRunAt, &sc.ColumnID, &sc.DelaySec, &options, &sc.LastRunAt, &sc.CreatedAt, &sc.UpdatedAt,
+			&sc.AgentName, &sc.AgentImage, &sc.AgentKind, &sc.AgentRunnerScope, &sc.AgentOwnerUserID,
+			&sc.LastRunStatus, &sc.PendingRuns); err != nil {
 			return nil, err
 		}
 		sc.Options = map[string]any{}
@@ -783,6 +808,54 @@ func (s *Store) AgentRunStats(ctx context.Context, teamID int) (map[string]any, 
 	return out, nil
 }
 
+// AgentUsageRow is one per-day, per-agent, per-project aggregate of agent runs.
+type AgentUsageRow struct {
+	TeamID       int
+	ProjectID    int
+	AgentID      int
+	Day          string
+	Runs         int
+	Errors       int
+	InputTokens  int
+	OutputTokens int
+}
+
+// AgentUsage aggregates agent runs for the given teams in [since, until).
+func (s *Store) AgentUsage(ctx context.Context, teamIDs []int, since, until time.Time) ([]AgentUsageRow, error) {
+	out := []AgentUsageRow{}
+	if len(teamIDs) == 0 {
+		return out, nil
+	}
+	marks := make([]string, len(teamIDs))
+	args := make([]any, 0, len(teamIDs)+2)
+	for i, id := range teamIDs {
+		marks[i] = "$" + itoa(i+1)
+		args = append(args, id)
+	}
+	args = append(args, since, until)
+	rows, err := s.Pool.Query(ctx, `SELECT a.team_id,r.project_id,r.agent_id,
+		to_char(COALESCE(r.finished_at,r.started_at,r.created_at)::date,'YYYY-MM-DD'),
+		count(*),sum(CASE WHEN r.status='failed' THEN 1 ELSE 0 END),
+		sum(COALESCE(r.input_tokens,0)),sum(COALESCE(r.output_tokens,0))
+		FROM agent_run r JOIN ai_agent a ON a.id=r.agent_id
+		WHERE a.team_id IN (`+strings.Join(marks, ",")+`)
+		  AND COALESCE(r.finished_at,r.started_at,r.created_at) >= $`+itoa(len(teamIDs)+1)+`
+		  AND COALESCE(r.finished_at,r.started_at,r.created_at) < $`+itoa(len(teamIDs)+2)+`
+		GROUP BY 1,2,3,4 ORDER BY 4`, args...)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var row AgentUsageRow
+		if err := rows.Scan(&row.TeamID, &row.ProjectID, &row.AgentID, &row.Day, &row.Runs, &row.Errors, &row.InputTokens, &row.OutputTokens); err != nil {
+			return out, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
 // AgentRunsForTeam lists recent runs across a team.
 func (s *Store) AgentRunsForTeam(ctx context.Context, teamID, limit int) ([]AgentRun, error) {
 	if limit <= 0 {
@@ -800,6 +873,60 @@ func (s *Store) AgentRunsForTeam(ctx context.Context, teamID, limit int) ([]Agen
 			return nil, err
 		}
 		out = append(out, *r)
+	}
+	return out, rows.Err()
+}
+
+// RunsForProjects lists every run of the given projects, newest first.
+func (s *Store) RunsForProjects(ctx context.Context, projectIDs []int) ([]AgentRun, error) {
+	out := []AgentRun{}
+	if len(projectIDs) == 0 {
+		return out, nil
+	}
+	marks := make([]string, len(projectIDs))
+	args := make([]any, len(projectIDs))
+	for i, id := range projectIDs {
+		args[i] = id
+		marks[i] = "$" + itoa(i+1)
+	}
+	rows, err := s.Pool.Query(ctx, runSelect+` WHERE r.project_id IN (`+strings.Join(marks, ",")+`) ORDER BY r.id DESC`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		r, err := scanRun(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *r)
+	}
+	return out, rows.Err()
+}
+
+// AccessibleProjects lists projects the user can see across workspaces.
+func (s *Store) AccessibleProjects(ctx context.Context, userID string, all bool) ([]Project, error) {
+	q := `SELECT ` + projectCols + ` FROM project p JOIN team t ON t.id=p.team_id WHERE p.archived_at IS NULL`
+	args := []any{}
+	if !all {
+		args = append(args, userID)
+		q += ` AND (EXISTS (SELECT 1 FROM workspace_manager wm WHERE wm.workspace_id=t.workspace_id AND wm.user_id=$1)
+			OR EXISTS (SELECT 1 FROM team_member tm WHERE tm.team_id=t.id AND tm.user_id=$1)
+			OR EXISTS (SELECT 1 FROM project_member pm WHERE pm.project_id=p.id AND pm.user_id=$1))`
+	}
+	q += ` ORDER BY p.name, p.id`
+	rows, err := s.Pool.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Project{}
+	for rows.Next() {
+		p, err := scanProject(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *p)
 	}
 	return out, rows.Err()
 }
@@ -1026,7 +1153,17 @@ func (s *Store) ScheduleRuns(ctx context.Context, scheduleID, limit int) ([]Agen
 // CancelScheduleRuns cancels pending runs of a schedule.
 func (s *Store) CancelScheduleRuns(ctx context.Context, scheduleID int) (int64, error) {
 	tag, err := s.Pool.Exec(ctx, `UPDATE agent_run SET status='canceled',finished_at=now(),lease_expires_at=NULL
-		WHERE schedule_id=$1 AND status IN ('queued','running')`, scheduleID)
+		WHERE schedule_id=$1 AND status='queued' AND started_at IS NULL`, scheduleID)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
+// CancelScheduleRun cancels one pending run of a schedule.
+func (s *Store) CancelScheduleRun(ctx context.Context, scheduleID, runID int) (int64, error) {
+	tag, err := s.Pool.Exec(ctx, `UPDATE agent_run SET status='canceled',finished_at=now(),lease_expires_at=NULL
+		WHERE schedule_id=$1 AND id=$2 AND status='queued' AND started_at IS NULL`, scheduleID, runID)
 	if err != nil {
 		return 0, err
 	}

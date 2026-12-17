@@ -22,16 +22,17 @@ type User struct {
 
 // Workspace is the top-level tenant.
 type Workspace struct {
-	ID                int       `json:"id"`
-	Name              string    `json:"name"`
-	Slug              string    `json:"slug"`
-	Color             string    `json:"color"`
-	TeamCreation      string    `json:"teamCreation"`
-	MaxConcurrentRuns int       `json:"maxConcurrentRuns"`
-	SharingEnabled    bool      `json:"sharingEnabled"`
-	SharingTeamsOnly  bool      `json:"sharingTeamsOnly"`
-	Inherited         bool      `json:"inherited"`
-	CreatedAt         time.Time `json:"createdAt"`
+	ID                    int       `json:"id"`
+	Name                  string    `json:"name"`
+	Slug                  string    `json:"slug"`
+	Color                 string    `json:"color"`
+	TeamCreation          string    `json:"teamCreation"`
+	MaxConcurrentRuns     int       `json:"maxConcurrentRuns"`
+	SharingEnabled        bool      `json:"sharingEnabled"`
+	SharingTeamsOnly      bool      `json:"sharingTeamsOnly"`
+	JoinRequestResponders string    `json:"joinRequestResponders"`
+	Inherited             bool      `json:"inherited"`
+	CreatedAt             time.Time `json:"createdAt"`
 }
 
 type Team struct {
@@ -152,12 +153,14 @@ type LabelGroup struct {
 type Cycle struct {
 	ID          int        `json:"id"`
 	ProjectID   int        `json:"projectId"`
+	TeamID      *int       `json:"teamId"`
 	Name        string     `json:"name"`
 	Goal        string     `json:"goal"`
 	StartDate   time.Time  `json:"startDate"`
 	EndDate     time.Time  `json:"endDate"`
 	CompletedAt *time.Time `json:"completedAt,omitempty"`
 	CreatedAt   time.Time  `json:"createdAt"`
+	UpdatedAt   time.Time  `json:"updatedAt"`
 	Total       int        `json:"total"`
 	Completed   int        `json:"completed"`
 }
@@ -165,6 +168,7 @@ type Cycle struct {
 type Initiative struct {
 	ID          int        `json:"id"`
 	ProjectID   int        `json:"projectId"`
+	TeamID      *int       `json:"teamId,omitempty"`
 	Title       string     `json:"title"`
 	Description string     `json:"description"`
 	Status      string     `json:"status"`
@@ -196,83 +200,151 @@ type Activity struct {
 }
 
 type Checklist struct {
-	ID    int             `json:"id"`
-	Title string          `json:"title"`
-	Items []ChecklistItem `json:"items"`
+	ID       int             `json:"id"`
+	Title    string          `json:"title"`
+	Position float64         `json:"position"`
+	Items    []ChecklistItem `json:"items"`
 }
 
+// ChecklistItem is one checkbox line. The database column is still named
+// "title"; the wire contract upstream calls it "content". Title stays on the
+// payload for the bundled web UI.
 type ChecklistItem struct {
-	ID    int    `json:"id"`
-	Title string `json:"title"`
-	Done  bool   `json:"done"`
+	ID       int     `json:"id"`
+	Content  string  `json:"content"`
+	Title    string  `json:"title,omitempty"`
+	Done     bool    `json:"done"`
+	Position float64 `json:"position"`
 }
 
+// Attachment is the upstream attachment DTO. "id" is the public UUID the raw
+// and replace routes address, and "url" is the no-auth download link.
+// PublicID is kept for the bundled web UI.
 type Attachment struct {
-	ID          int       `json:"id"`
-	PublicID    string    `json:"publicId"`
-	IssueID     int       `json:"issueId"`
-	Filename    string    `json:"filename"`
-	ContentType string    `json:"contentType"`
-	SizeBytes   int64     `json:"sizeBytes"`
-	CreatedAt   time.Time `json:"createdAt"`
+	ID           int       `json:"-"`
+	PublicID     string    `json:"publicId"`
+	URLID        string    `json:"id"`
+	IssueID      int       `json:"issueId"`
+	Filename     string    `json:"filename"`
+	ContentType  string    `json:"contentType"`
+	SizeBytes    int64     `json:"sizeBytes"`
+	CreatedAt    time.Time `json:"createdAt"`
+	URL          string    `json:"url"`
+	CommentCount int       `json:"commentCount,omitempty"`
+}
+
+// SetURL records the download link and mirrors the public id into the
+// upstream "id" field.
+func (a *Attachment) SetURL(url string) {
+	a.URL = url
+	a.URLID = a.PublicID
+}
+
+// DocumentAsset is a file embedded in a Docs page.
+type DocumentAsset struct {
+	ID               int       `json:"-"`
+	PublicID         string    `json:"id"`
+	DocumentID       int       `json:"-"`
+	Filename         string    `json:"filename"`
+	ContentType      string    `json:"contentType"`
+	SizeBytes        int64     `json:"sizeBytes"`
+	UploadedByUserID *string   `json:"uploadedByUserId"`
+	CreatedAt        time.Time `json:"createdAt"`
+	URL              string    `json:"url"`
+	EmbedURL         string    `json:"embedUrl"`
+	StorageKey       string    `json:"-"`
 }
 
 type Document struct {
+	ID                   int            `json:"id"`
+	WorkspaceID          int            `json:"workspaceId"`
+	TeamID               *int           `json:"teamId"`
+	ProjectID            int            `json:"projectId"`
+	ParentID             *int           `json:"parentId,omitempty"`
+	Title                string         `json:"title"`
+	Content              string         `json:"content"`
+	ContentJSON          map[string]any `json:"contentJson"`
+	Icon                 *string        `json:"icon,omitempty"`
+	Cover                *string        `json:"cover"`
+	CoverPosition        int            `json:"coverPosition"`
+	Metadata             map[string]any `json:"metadata"`
+	FullWidth            bool           `json:"fullWidth"`
+	IsPrivate            bool           `json:"isPrivate"`
+	IsLocked             bool           `json:"isLocked"`
+	IsPinned             bool           `json:"isPinned"`
+	PinPosition          *float64       `json:"pinPosition"`
+	ArchivedAt           *time.Time     `json:"archivedAt,omitempty"`
+	Position             float64        `json:"position"`
+	Version              int            `json:"version"`
+	OwnerUserID          *string        `json:"ownerUserId,omitempty"`
+	CreatedByUserID      *string        `json:"createdByUserId,omitempty"`
+	UpdatedByUserID      *string        `json:"updatedByUserId,omitempty"`
+	ShareToken           *string        `json:"shareToken,omitempty"`
+	ShareExpiresAt       *time.Time     `json:"shareExpiresAt,omitempty"`
+	ShareIncludeChildren bool           `json:"shareIncludeChildren"`
+	ShareIncludeIssues   bool           `json:"shareIncludeIssues"`
+	Visibility           string         `json:"visibility"`
+	MemberIDs            []string       `json:"memberIds"`
+	IsFavorite           bool           `json:"isFavorite"`
+	HasSubpages          bool           `json:"hasSubpages"`
+	AccessFromParent     bool           `json:"accessFromParent"`
+	CreatedAt            time.Time      `json:"createdAt"`
+	UpdatedAt            time.Time      `json:"updatedAt"`
+}
+
+// IssueDocumentShare is a shared document whose public link shows an issue.
+type IssueDocumentShare struct {
+	DocumentID int        `json:"documentId"`
+	Title      string     `json:"title"`
+	ExpiresAt  *time.Time `json:"expiresAt"`
+}
+
+type DocumentComment struct {
+	ID              string     `json:"id"`
+	DocumentID      int        `json:"documentId"`
+	DocumentVersion int        `json:"documentVersion"`
+	ParentID        *string    `json:"parentId"`
+	AuthorID        *string    `json:"authorId"`
+	AuthorName      *string    `json:"authorName"`
+	AuthorImage     *string    `json:"authorImage,omitempty"`
+	Body            string     `json:"body"`
+	Quote           string     `json:"quote"`
+	From            *int       `json:"from"`
+	To              *int       `json:"to"`
+	Orphaned        bool       `json:"orphaned"`
+	ResolvedAt      *time.Time `json:"resolvedAt"`
+	ResolvedByName  *string    `json:"resolvedByName"`
+	CreatedAt       time.Time  `json:"createdAt"`
+	UpdatedAt       time.Time  `json:"updatedAt"`
+}
+
+type NoteBoard struct {
 	ID              int            `json:"id"`
 	ProjectID       int            `json:"projectId"`
-	ParentID        *int           `json:"parentId,omitempty"`
-	Title           string         `json:"title"`
-	Content         string         `json:"content"`
-	Icon            *string        `json:"icon,omitempty"`
-	Metadata        map[string]any `json:"metadata"`
-	FullWidth       bool           `json:"fullWidth"`
-	IsPrivate       bool           `json:"isPrivate"`
-	IsLocked        bool           `json:"isLocked"`
-	IsPinned        bool           `json:"isPinned"`
-	ArchivedAt      *time.Time     `json:"archivedAt,omitempty"`
-	Position        float64        `json:"position"`
-	Version         int            `json:"version"`
-	OwnerUserID     *string        `json:"ownerUserId,omitempty"`
-	CreatedByUserID *string        `json:"createdByUserId,omitempty"`
-	UpdatedByUserID *string        `json:"updatedByUserId,omitempty"`
-	ShareToken      *string        `json:"shareToken,omitempty"`
+	OwnerUserID     *string        `json:"ownerUserId"`
+	CreatedByUserID *string        `json:"createdByUserId"`
+	Visibility      string         `json:"visibility"`
+	MemberIDs       []string       `json:"memberIds"`
+	Name            string         `json:"name"`
+	Canvas          map[string]any `json:"canvas"`
 	CreatedAt       time.Time      `json:"createdAt"`
 	UpdatedAt       time.Time      `json:"updatedAt"`
 }
 
-type DocumentComment struct {
-	ID         string     `json:"id"`
-	DocumentID int        `json:"documentId"`
-	ParentID   *string    `json:"parentId,omitempty"`
-	AuthorID   *string    `json:"authorId,omitempty"`
-	AuthorName *string    `json:"authorName,omitempty"`
-	Body       string     `json:"body"`
-	Quote      string     `json:"quote"`
-	ResolvedAt *time.Time `json:"resolvedAt,omitempty"`
-	CreatedAt  time.Time  `json:"createdAt"`
-}
-
-type NoteBoard struct {
-	ID        int            `json:"id"`
-	ProjectID int            `json:"projectId"`
-	Name      string         `json:"name"`
-	Canvas    map[string]any `json:"canvas"`
-	CreatedAt time.Time      `json:"createdAt"`
-	UpdatedAt time.Time      `json:"updatedAt"`
-}
-
 type View struct {
-	ID          int            `json:"id"`
-	ProjectID   int            `json:"projectId"`
-	Name        string         `json:"name"`
-	Icon        *string        `json:"icon,omitempty"`
-	Filters     map[string]any `json:"filters"`
-	Display     map[string]any `json:"display"`
-	Position    float64        `json:"position"`
-	IsPrivate   bool           `json:"isPrivate"`
-	OwnerUserID *string        `json:"ownerUserId,omitempty"`
-	ShareToken  *string        `json:"shareToken,omitempty"`
-	CreatedAt   time.Time      `json:"createdAt"`
+	ID             int            `json:"id"`
+	ProjectID      int            `json:"projectId"`
+	Name           string         `json:"name"`
+	Icon           *string        `json:"icon,omitempty"`
+	Filters        map[string]any `json:"filters"`
+	Display        map[string]any `json:"display"`
+	Position       float64        `json:"position"`
+	IsPrivate      bool           `json:"isPrivate"`
+	OwnerUserID    *string        `json:"ownerUserId,omitempty"`
+	ShareToken     *string        `json:"shareToken,omitempty"`
+	ShareExtended  bool           `json:"shareExtended"`
+	ShareExpiresAt *time.Time     `json:"shareExpiresAt,omitempty"`
+	CreatedAt      time.Time      `json:"createdAt"`
 }
 
 type Notification struct {
@@ -329,50 +401,71 @@ type Agent struct {
 }
 
 type AgentRun struct {
-	ID            int        `json:"id"`
-	AgentID       int        `json:"agentId"`
-	ProjectID     int        `json:"projectId"`
-	IssueID       *int       `json:"issueId,omitempty"`
-	ScheduleID    *int       `json:"scheduleId,omitempty"`
-	RequestedBy   *string    `json:"requestedByUserId,omitempty"`
-	ParentRunID   *int       `json:"parentRunId,omitempty"`
-	RootRunID     *int       `json:"rootRunId,omitempty"`
-	DocumentID    *int       `json:"documentId,omitempty"`
-	Trigger       string     `json:"trigger"`
-	Prompt        string     `json:"prompt"`
-	ThreadID      string     `json:"threadId"`
-	Status        string     `json:"status"`
-	Attempts      int        `json:"attempts"`
-	ClaimedBy     *string    `json:"claimedBy,omitempty"`
-	LastError     *string    `json:"lastError,omitempty"`
-	Output        *string    `json:"output,omitempty"`
-	InputTokens   *int       `json:"inputTokens,omitempty"`
-	OutputTokens  *int       `json:"outputTokens,omitempty"`
-	StartedAt     *time.Time `json:"startedAt,omitempty"`
-	FinishedAt    *time.Time `json:"finishedAt,omitempty"`
-	CreatedAt     time.Time  `json:"createdAt"`
-	AgentName     string     `json:"agentName,omitempty"`
-	AgentUsername string     `json:"agentUsername,omitempty"`
-	IssueKey      *string    `json:"issueKey,omitempty"`
-	IssueTitle    *string    `json:"issueTitle,omitempty"`
+	ID                 int        `json:"id"`
+	AgentID            int        `json:"agentId"`
+	ProjectID          int        `json:"projectId"`
+	IssueID            *int       `json:"issueId,omitempty"`
+	ScheduleID         *int       `json:"scheduleId,omitempty"`
+	RequestedBy        *string    `json:"requestedByUserId,omitempty"`
+	ParentRunID        *int       `json:"parentRunId,omitempty"`
+	RootRunID          *int       `json:"rootRunId,omitempty"`
+	DocumentID         *int       `json:"documentId,omitempty"`
+	Trigger            string     `json:"trigger"`
+	Prompt             string     `json:"prompt"`
+	ThreadID           string     `json:"threadId"`
+	Status             string     `json:"status"`
+	Attempts           int        `json:"attempts"`
+	ClaimedBy          *string    `json:"claimedBy,omitempty"`
+	LastError          *string    `json:"lastError,omitempty"`
+	Output             *string    `json:"output,omitempty"`
+	InputTokens        *int       `json:"inputTokens,omitempty"`
+	OutputTokens       *int       `json:"outputTokens,omitempty"`
+	StartedAt          *time.Time `json:"startedAt,omitempty"`
+	FinishedAt         *time.Time `json:"finishedAt,omitempty"`
+	CreatedAt          time.Time  `json:"createdAt"`
+	AgentName          string     `json:"agentName,omitempty"`
+	AgentUsername      string     `json:"agentUsername,omitempty"`
+	AgentKind          string     `json:"-"`
+	AgentImage         *string    `json:"-"`
+	IssueKey           *string    `json:"issueKey,omitempty"`
+	IssueTitle         *string    `json:"issueTitle,omitempty"`
+	IssueSequence      *int       `json:"-"`
+	ProjectKey         string     `json:"-"`
+	TeamRef            string     `json:"-"`
+	ScheduleName       *string    `json:"-"`
+	DocumentTitle      *string    `json:"-"`
+	StartedByUserID    *string    `json:"-"`
+	NextAttemptAt      time.Time  `json:"-"`
+	ExecutionStartedAt *time.Time `json:"-"`
+	ScheduledFor       *time.Time `json:"-"`
 }
 
 type AgentSchedule struct {
-	ID        int            `json:"id"`
-	AgentID   int            `json:"agentId"`
-	ProjectID int            `json:"projectId"`
-	Name      string         `json:"name"`
-	Prompt    string         `json:"prompt"`
-	Type      string         `json:"type"`
-	Cron      *string        `json:"cron,omitempty"`
-	Timezone  string         `json:"timezone"`
-	Status    string         `json:"status"`
-	NextRunAt *time.Time     `json:"nextRunAt,omitempty"`
-	ColumnID  *int           `json:"columnId,omitempty"`
-	DelaySec  int            `json:"delaySec"`
-	Options   map[string]any `json:"options"`
-	LastRunAt *time.Time     `json:"lastRunAt,omitempty"`
-	CreatedAt time.Time      `json:"createdAt"`
+	ID               int            `json:"id"`
+	AgentID          int            `json:"agentId"`
+	ProjectID        int            `json:"projectId"`
+	AgentName        string         `json:"agentName"`
+	AgentImage       *string        `json:"agentImage"`
+	Name             string         `json:"name"`
+	Prompt           string         `json:"prompt"`
+	Type             string         `json:"type"`
+	Cron             *string        `json:"cron"`
+	Timezone         string         `json:"timezone"`
+	Status           string         `json:"status"`
+	NextRunAt        *time.Time     `json:"nextRunAt"`
+	ColumnID         *int           `json:"columnId"`
+	DelaySec         int            `json:"delaySec"`
+	Options          map[string]any `json:"options"`
+	LastRunAt        *time.Time     `json:"lastRunAt"`
+	LastRunStatus    *string        `json:"lastRunStatus"`
+	PendingRuns      int            `json:"pendingRuns"`
+	CanTrigger       bool           `json:"canTrigger"`
+	Supported        bool           `json:"supported"`
+	CreatedAt        time.Time      `json:"createdAt"`
+	UpdatedAt        time.Time      `json:"updatedAt"`
+	AgentKind        string         `json:"-"`
+	AgentRunnerScope string         `json:"-"`
+	AgentOwnerUserID *string        `json:"-"`
 }
 
 type ChatThread struct {

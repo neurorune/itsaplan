@@ -9,7 +9,7 @@ import (
 
 // Attachments lists an issue's uploaded files.
 func (s *Store) Attachments(ctx context.Context, issueID int) ([]Attachment, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT id::text,public_id::text,issue_id,filename,content_type,size_bytes,created_at
+	rows, err := s.Pool.Query(ctx, `SELECT id,public_id::text,issue_id,filename,content_type,size_bytes,created_at
 		FROM issue_attachment WHERE issue_id=$1 ORDER BY id`, issueID)
 	if err != nil {
 		return nil, err
@@ -18,26 +18,34 @@ func (s *Store) Attachments(ctx context.Context, issueID int) ([]Attachment, err
 	out := []Attachment{}
 	for rows.Next() {
 		var a Attachment
-		var publicID string
-		if err := rows.Scan(&publicID, &publicID, &a.IssueID, &a.Filename, &a.ContentType, &a.SizeBytes, &a.CreatedAt); err != nil {
+		if err := rows.Scan(&a.ID, &a.PublicID, &a.IssueID, &a.Filename, &a.ContentType, &a.SizeBytes, &a.CreatedAt); err != nil {
 			return nil, err
 		}
-		a.PublicID = publicID
+		a.SetURL(attachmentURL(a.PublicID))
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// attachmentURL is the no-auth raw link the web app renders for a file.
+func attachmentURL(publicID string) string {
+	if publicID == "" {
+		return ""
+	}
+	return "/attachments/" + publicID + "/raw"
 }
 
 // AttachmentByPublicID loads one attachment and its storage key.
 func (s *Store) AttachmentByPublicID(ctx context.Context, publicID string) (*Attachment, string, error) {
 	var a Attachment
 	var key string
-	err := s.Pool.QueryRow(ctx, `SELECT id::text,public_id::text,issue_id,storage_key,filename,content_type,size_bytes,created_at
+	err := s.Pool.QueryRow(ctx, `SELECT id,public_id::text,issue_id,storage_key,filename,content_type,size_bytes,created_at
 		FROM issue_attachment WHERE public_id::text=$1`, publicID).
-		Scan(&a.PublicID, &a.PublicID, &a.IssueID, &key, &a.Filename, &a.ContentType, &a.SizeBytes, &a.CreatedAt)
+		Scan(&a.ID, &a.PublicID, &a.IssueID, &key, &a.Filename, &a.ContentType, &a.SizeBytes, &a.CreatedAt)
 	if err != nil {
 		return nil, "", err
 	}
+	a.SetURL(attachmentURL(a.PublicID))
 	return &a, key, nil
 }
 
@@ -52,6 +60,7 @@ func (s *Store) CreateAttachment(ctx context.Context, issueID int, storageKey, f
 		VALUES($1,$2,$3,$4,$5,$6,now()) RETURNING id,public_id::text,issue_id,filename,content_type,size_bytes,created_at`,
 		issueID, storageKey, filename, contentType, size, nilSource).
 		Scan(&a.ID, &a.PublicID, &a.IssueID, &a.Filename, &a.ContentType, &a.SizeBytes, &a.CreatedAt)
+	a.SetURL(attachmentURL(a.PublicID))
 	return &a, err
 }
 
@@ -151,6 +160,7 @@ func (s *Store) Watchers(ctx context.Context, issueID int) ([]User, error) {
 		if err != nil {
 			return nil, err
 		}
+		u.Image = AvatarImage(u.ID, u.Image)
 		out = append(out, *u)
 	}
 	return out, rows.Err()
@@ -205,4 +215,22 @@ func (s *Store) DeleteAttachmentByPublicID(ctx context.Context, publicID string)
 	var key string
 	err := s.Pool.QueryRow(ctx, `DELETE FROM issue_attachment WHERE public_id::text=$1 RETURNING storage_key`, publicID).Scan(&key)
 	return key, err
+}
+
+// ReplaceAttachmentContent swaps the file behind an attachment, keeping its
+// public id and so its URL. It returns the updated row; the caller deletes the
+// storage key it replaced.
+func (s *Store) ReplaceAttachmentContent(ctx context.Context, publicID, storageKey, filename, contentType string, size int64) (*Attachment, error) {
+	var a Attachment
+	err := s.Pool.QueryRow(ctx, `UPDATE issue_attachment
+		SET storage_key=$2,filename=$3,content_type=$4,size_bytes=$5
+		WHERE public_id::text=$1
+		RETURNING id,public_id::text,issue_id,filename,content_type,size_bytes,created_at`,
+		publicID, storageKey, filename, contentType, size).
+		Scan(&a.ID, &a.PublicID, &a.IssueID, &a.Filename, &a.ContentType, &a.SizeBytes, &a.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	a.SetURL(attachmentURL(a.PublicID))
+	return &a, nil
 }

@@ -70,7 +70,10 @@ func NewCipher(key string) (*Cipher, error) {
 		}
 	}
 	if len(raw) != 32 {
-		return nil, errors.New("APP_ENCRYPTION_KEY must be 32 bytes")
+		// Derive a 32-byte key from any sufficiently random secret with
+		// SHA-256 so existing deployments do not need a specific format.
+		sum := sha256.Sum256([]byte(key))
+		raw = sum[:]
 	}
 	block, err := aes.NewCipher(raw)
 	if err != nil {
@@ -159,4 +162,15 @@ func Slug(s string) string {
 		out = "item"
 	}
 	return out
+}
+
+func subtleCompare(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	var v byte
+	for i := 0; i < len(a); i++ {
+		v |= a[i] ^ b[i]
+	}
+	return v == 0
 }

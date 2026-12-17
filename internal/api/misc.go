@@ -3,8 +3,10 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,18 +25,10 @@ func (s *Server) registerMisc(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /notifications", s.h(s.clearNotifications))
 
 	// webhooks
-	mux.HandleFunc("GET /projects/{projectRef}/webhooks", s.h(s.listWebhooks))
-	mux.HandleFunc("GET /projects/{projectRef}/webhooks/event-types", s.h(s.webhookEventTypes))
-	mux.HandleFunc("POST /projects/{projectRef}/webhooks", s.h(s.createWebhook))
-	mux.HandleFunc("GET /webhooks/{webhookId}/deliveries", s.h(s.webhookDeliveries))
-	mux.HandleFunc("PATCH /webhooks/{webhookId}", s.h(s.updateWebhook))
-	mux.HandleFunc("DELETE /webhooks/{webhookId}", s.h(s.deleteWebhook))
-	mux.HandleFunc("POST /webhooks/{webhookId}/secret", s.h(s.rotateWebhookSecret))
-	mux.HandleFunc("POST /incoming-webhooks/github/{webhookId}", s.h(s.githubWebhook))
-	mux.HandleFunc("POST /incoming-webhooks/git/{webhookId}", s.h(s.githubWebhook))
 
 	// boards
 	mux.HandleFunc("GET /boards", s.h(s.listBoards))
+	mux.HandleFunc("GET /boards/{boardId}", s.h(s.getBoard))
 	mux.HandleFunc("POST /boards", s.h(s.createBoard))
 	mux.HandleFunc("PATCH /boards/{boardId}", s.h(s.updateBoard))
 	mux.HandleFunc("DELETE /boards/{boardId}", s.h(s.deleteBoard))
@@ -63,7 +57,7 @@ func (s *Server) registerMisc(mux *http.ServeMux) {
 	// attachments + media
 	mux.HandleFunc("GET /attachments/{publicId}/raw", s.h(s.rawAttachment))
 	mux.HandleFunc("GET /attachments/view", s.h(s.viewAttachment))
-	mux.HandleFunc("PUT /attachments/{publicId}", s.h(s.renameAttachment))
+	mux.HandleFunc("PUT /attachments/{publicId}", s.h(s.replaceAttachment))
 	mux.HandleFunc("GET /initiative-attachments/{publicId}/raw", s.h(s.rawInitiativeAttachment))
 	mux.HandleFunc("DELETE /initiative-attachments/{publicId}", s.h(s.deleteInitiativeAttachment))
 	mux.HandleFunc("GET /avatars/{id}/raw", s.h(s.avatarRaw))
@@ -81,12 +75,6 @@ func (s *Server) registerMisc(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /account/notification-preferences", s.h(s.updateAccountNotificationPreferences))
 	mux.HandleFunc("GET /account/connected-apps", s.h(s.connectedApps))
 	mux.HandleFunc("DELETE /account/connected-apps/{clientId}", s.h(s.removeConnectedApp))
-	mux.HandleFunc("GET /account/git-accounts", s.h(s.gitAccounts))
-	mux.HandleFunc("POST /account/git-accounts", s.h(s.linkGitAccount))
-	mux.HandleFunc("POST /account/git-accounts/check", s.h(s.checkGitAccount))
-	mux.HandleFunc("DELETE /account/git-accounts/{accountId}", s.h(s.unlinkGitAccount))
-	mux.HandleFunc("GET /account/git-accounts/{accountId}/repositories", s.h(s.gitAccountRepositories))
-	mux.HandleFunc("GET /account/git-accounts/{accountId}/synced-repositories", s.h(s.gitAccountRepositories))
 	mux.HandleFunc("GET /me/invites", s.h(s.myInvites))
 	mux.HandleFunc("GET /invites/{token}", s.h(s.teamInviteInfo))
 	mux.HandleFunc("POST /invites/{token}/accept", s.h(s.acceptTeamInvite))
@@ -106,36 +94,18 @@ func (s *Server) registerMisc(mux *http.ServeMux) {
 	mux.HandleFunc("GET /sync/rev", s.h(s.syncRev))
 
 	// platform integrations
-	mux.HandleFunc("GET /slack/accounts", s.h(s.slackAccounts))
-	mux.HandleFunc("POST /slack/accounts/complete", s.h(s.slackComplete))
-	mux.HandleFunc("POST /slack/accounts/{slackTeamId}/link", s.h(s.slackLink))
-	mux.HandleFunc("DELETE /slack/accounts/{slackTeamId}", s.h(s.slackUnlink))
-	mux.HandleFunc("GET /discord/account", s.h(s.platformAccount))
-	mux.HandleFunc("POST /discord/account/complete", s.h(s.platformComplete))
-	mux.HandleFunc("POST /discord/account/link", s.h(s.platformComplete))
-	mux.HandleFunc("DELETE /discord/account", s.h(s.platformUnlink))
-	mux.HandleFunc("GET /telegram/account", s.h(s.platformAccount))
-	mux.HandleFunc("POST /telegram/account/link", s.h(s.platformComplete))
-	mux.HandleFunc("DELETE /telegram/account", s.h(s.platformUnlink))
-	mux.HandleFunc("GET /push/config", s.h(s.pushConfig))
-	mux.HandleFunc("GET /push/subscriptions", s.h(s.pushSubscriptions))
-	mux.HandleFunc("POST /push/subscriptions", s.h(s.pushSubscribe))
-	mux.HandleFunc("DELETE /push/subscriptions", s.h(s.pushUnsubscribe))
 
 	// docs, discovery, mcp
 	mux.HandleFunc("GET /", s.h(s.rootCheck))
 	mux.HandleFunc("GET /docs", s.h(s.apiDocs))
 	mux.HandleFunc("GET /docs/json", s.h(s.openapi))
-	mux.HandleFunc("GET /.well-known/oauth-authorization-server", s.h(s.oauthMetadata))
-	mux.HandleFunc("GET /.well-known/oauth-authorization-server/{rest...}", s.h(s.oauthMetadata))
-	mux.HandleFunc("GET /.well-known/openid-configuration", s.h(s.openidMetadata))
-	mux.HandleFunc("GET /.well-known/openid-configuration/{rest...}", s.h(s.openidMetadata))
-	mux.HandleFunc("GET /.well-known/oauth-protected-resource", s.h(s.protectedResource))
-	mux.HandleFunc("GET /.well-known/oauth-protected-resource/{rest...}", s.h(s.protectedResource))
-	mux.HandleFunc("GET /mcp", s.h(s.mcpGet))
-	mux.HandleFunc("POST /mcp", s.h(s.mcpPost))
-	mux.HandleFunc("DELETE /mcp", s.h(s.mcpDelete))
-	mux.HandleFunc("ALL /api/auth/{rest...}", s.h(s.authCompat))
+	// Unknown better-auth paths answer a JSON 404 instead of a fake success.
+	// Registered per method so the OPTIONS preflight routes stay more specific.
+	for _, prefix := range []string{"/api/auth/{rest...}", "/auth/{rest...}"} {
+		for _, method := range []string{"GET", "POST", "PUT", "PATCH", "DELETE"} {
+			mux.HandleFunc(method+" "+prefix, s.h(s.authCompat))
+		}
+	}
 
 	// god admin
 	mux.HandleFunc("GET /god/users", s.h(s.godUsers))
@@ -157,16 +127,10 @@ func (s *Server) registerMisc(mux *http.ServeMux) {
 	mux.HandleFunc("GET /god/updates", s.h(s.godUpdates))
 	mux.HandleFunc("GET /god/updates/releases", s.h(s.godUpdates))
 	mux.HandleFunc("POST /god/updates/check", s.h(s.godUpdates))
-	mux.HandleFunc("GET /god/scim", s.h(s.godScim))
-	mux.HandleFunc("PATCH /god/scim", s.h(s.saveGodSetting("scim")))
-	mux.HandleFunc("GET /god/scim/groups", s.h(s.godScimGroups))
-	mux.HandleFunc("GET /god/scim/projects", s.h(s.godScimProjects))
-	mux.HandleFunc("POST /god/scim/token", s.h(s.godScimToken))
-	mux.HandleFunc("PUT /god/scim/groups/{groupId}/mappings", s.h(s.godScimMappings))
 	for _, key := range []string{"agent-settings", "api-docs-settings", "api-key-settings", "auth-settings",
-		"discord-settings", "email-settings", "email-templates", "embed-sites", "google-settings",
+		"email-settings", "email-templates", "embed-sites", "google-settings",
 		"hotkey-settings", "job-settings", "oidc-settings", "project-defaults", "sharing-settings",
-		"slack-settings", "storage-settings", "telegram-settings"} {
+		"storage-settings", "telegram-settings"} {
 		k := key
 		mux.HandleFunc("GET /god/"+k, s.h(s.getGodSetting(k)))
 		mux.HandleFunc("PUT /god/"+k, s.h(s.saveGodSetting(k)))
@@ -175,24 +139,7 @@ func (s *Server) registerMisc(mux *http.ServeMux) {
 	mux.HandleFunc("POST /god/email-templates/preview", s.h(s.godEmailPreview))
 	mux.HandleFunc("POST /god/email-templates/test", s.h(s.godEmailTest))
 
-	// SCIM 2.0
-	mux.HandleFunc("GET /scim/v2/ServiceProviderConfig", s.h(s.scimServiceProviderConfig))
-	mux.HandleFunc("GET /scim/v2/ResourceTypes", s.h(s.scimResourceTypes))
-	mux.HandleFunc("GET /scim/v2/ResourceTypes/{id}", s.h(s.scimResourceTypes))
-	mux.HandleFunc("GET /scim/v2/Schemas", s.h(s.scimSchemas))
-	mux.HandleFunc("GET /scim/v2/Schemas/{id}", s.h(s.scimSchemas))
-	mux.HandleFunc("GET /scim/v2/Users", s.h(s.scimUsers))
-	mux.HandleFunc("POST /scim/v2/Users", s.h(s.scimCreateUser))
-	mux.HandleFunc("GET /scim/v2/Users/{id}", s.h(s.scimUser))
-	mux.HandleFunc("PUT /scim/v2/Users/{id}", s.h(s.scimUpdateUser))
-	mux.HandleFunc("PATCH /scim/v2/Users/{id}", s.h(s.scimUpdateUser))
-	mux.HandleFunc("DELETE /scim/v2/Users/{id}", s.h(s.scimDeleteUser))
-	mux.HandleFunc("GET /scim/v2/Groups", s.h(s.scimGroups))
-	mux.HandleFunc("POST /scim/v2/Groups", s.h(s.scimCreateGroup))
-	mux.HandleFunc("GET /scim/v2/Groups/{id}", s.h(s.scimGroup))
-	mux.HandleFunc("PUT /scim/v2/Groups/{id}", s.h(s.scimUpdateGroup))
-	mux.HandleFunc("PATCH /scim/v2/Groups/{id}", s.h(s.scimUpdateGroup))
-	mux.HandleFunc("DELETE /scim/v2/Groups/{id}", s.h(s.scimDeleteGroup))
+	// SCIM 2.0 routes are registered by registerBackendC.
 
 	// project extras
 	mux.HandleFunc("GET /projects/search", s.h(s.searchProjects))
@@ -221,6 +168,7 @@ func (s *Server) registerMisc(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /projects/{projectRef}/actions/reorder", s.h(s.reorderIssueActions))
 	mux.HandleFunc("GET /projects/{projectRef}/issue-templates", s.h(s.listIssueTemplates))
 	mux.HandleFunc("POST /projects/{projectRef}/issue-templates", s.h(s.createIssueTemplate))
+	mux.HandleFunc("GET /projects/{projectRef}/issue-templates/{templateId}", s.h(s.getIssueTemplate))
 	mux.HandleFunc("PATCH /projects/{projectRef}/issue-templates/{templateId}", s.h(s.updateIssueTemplate))
 	mux.HandleFunc("DELETE /projects/{projectRef}/issue-templates/{templateId}", s.h(s.deleteIssueTemplate))
 	mux.HandleFunc("POST /projects/{projectRef}/copy", s.h(s.copyProject))
@@ -230,28 +178,12 @@ func (s *Server) registerMisc(mux *http.ServeMux) {
 	mux.HandleFunc("POST /projects/{projectRef}/invites/{inviteId}/email", s.h(s.emailProjectInvite))
 	mux.HandleFunc("POST /projects/{projectRef}/invites/{inviteId}/renew", s.h(s.renewProjectInvite))
 	mux.HandleFunc("DELETE /projects/{projectRef}/invites/{inviteId}", s.h(s.deleteProjectInvite))
-	mux.HandleFunc("GET /projects/{projectRef}/repositories", s.h(s.projectRepositories))
-	mux.HandleFunc("GET /projects/{projectRef}/settings/git", s.h(s.projectGitSettings))
-	mux.HandleFunc("PATCH /projects/{projectRef}/settings/git", s.h(s.updateProjectGitSettings))
-	mux.HandleFunc("POST /projects/{projectRef}/settings/git/secret", s.h(s.projectGitSecret))
-	mux.HandleFunc("GET /projects/{projectRef}/settings/git/connections", s.h(s.projectGitConnections))
-	mux.HandleFunc("POST /projects/{projectRef}/settings/git/connections/{connectionId}/repositories", s.h(s.addProjectGitRepository))
-	mux.HandleFunc("GET /projects/{projectRef}/settings/git/connections/{connectionId}/repositories", s.h(s.projectRepositories))
-	mux.HandleFunc("DELETE /projects/{projectRef}/settings/git/connections/{connectionId}/repositories/{repositoryId}", s.h(s.removeProjectGitRepository))
-	mux.HandleFunc("GET /projects/{projectRef}/settings/git/repositories/{repositoryId}/mapping", s.h(s.gitRepositoryMapping))
-	mux.HandleFunc("PATCH /projects/{projectRef}/settings/git/repositories/{repositoryId}", s.h(s.updateGitRepositoryMapping))
-	mux.HandleFunc("POST /projects/{projectRef}/settings/git/repositories/{repositoryId}/issues/import", s.h(s.importGitIssues))
-	mux.HandleFunc("GET /projects/{projectRef}/import-jobs", s.h(s.listImportJobs))
-	mux.HandleFunc("POST /projects/{projectRef}/import-jobs", s.h(s.createImportJob))
-	mux.HandleFunc("GET /projects/{projectRef}/import-jobs/export", s.h(s.exportImportJob))
-	mux.HandleFunc("POST /projects/{projectRef}/import-jobs/{kind}/preview", s.h(s.importPreview))
-	mux.HandleFunc("POST /projects/{projectRef}/import-jobs/{kind}/test-connection", s.h(s.importTestConnection))
-	mux.HandleFunc("POST /projects/{projectRef}/import-jobs/test-connection", s.h(s.importTestConnection))
 
 	// team extras
 	mux.HandleFunc("GET /teams/{teamId}/roles", s.h(s.listRoles))
 	mux.HandleFunc("GET /teams/{teamId}/roles/options", s.h(s.listRoles))
 	mux.HandleFunc("POST /teams/{teamId}/roles", s.h(s.createRole))
+	mux.HandleFunc("GET /teams/{teamId}/roles/{roleId}", s.h(s.getRole))
 	mux.HandleFunc("PATCH /teams/{teamId}/roles/{roleId}", s.h(s.updateRole))
 	mux.HandleFunc("DELETE /teams/{teamId}/roles/{roleId}", s.h(s.deleteRole))
 	mux.HandleFunc("GET /teams/{teamId}/roles/{roleId}/usage", s.h(s.roleUsage))
@@ -272,12 +204,6 @@ func (s *Server) registerMisc(mux *http.ServeMux) {
 	mux.HandleFunc("POST /teams/{teamId}/projects/{projectId}/archive", s.h(s.archiveTeamProject))
 	mux.HandleFunc("POST /teams/{teamId}/projects/{projectId}/restore", s.h(s.restoreTeamProject))
 	mux.HandleFunc("POST /teams/{teamId}/projects/{projectId}/copy", s.h(s.copyTeamProject))
-	mux.HandleFunc("PATCH /teams/{teamId}/mcp", s.h(s.updateTeamMCP))
-	mux.HandleFunc("GET /teams/{teamId}/settings/git/connections", s.h(s.teamGitConnections))
-	mux.HandleFunc("POST /teams/{teamId}/settings/git/connections", s.h(s.createTeamGitConnection))
-	mux.HandleFunc("DELETE /teams/{teamId}/settings/git/connections/{connectionId}", s.h(s.deleteTeamGitConnection))
-	mux.HandleFunc("GET /teams/{teamId}/settings/git/connections/{connectionId}/repositories", s.h(s.teamGitRepositories))
-	mux.HandleFunc("GET /teams/{teamId}/settings/git/connections/{connectionId}/synced-repositories", s.h(s.teamGitRepositories))
 
 	// workspace extras
 	mux.HandleFunc("GET /workspaces/{workspaceId}/managers/candidates", s.h(s.managerCandidates))
@@ -297,16 +223,6 @@ func (s *Server) registerMisc(mux *http.ServeMux) {
 	mux.HandleFunc("GET /workspaces/{workspaceId}/template-publisher/author", s.h(s.templatePublisher))
 	mux.HandleFunc("PUT /workspaces/{workspaceId}/template-publisher/author", s.h(s.saveTemplatePublisher))
 	mux.HandleFunc("POST /workspaces/{workspaceId}/template-publisher/code", s.h(s.saveTemplatePublisher))
-	mux.HandleFunc("GET /workspaces/{workspaceId}/slack-settings", s.h(s.workspaceIntegrationSettings("slack")))
-	mux.HandleFunc("PUT /workspaces/{workspaceId}/slack-settings", s.h(s.saveWorkspaceIntegrationSettings("slack")))
-	mux.HandleFunc("GET /workspaces/{workspaceId}/discord-settings", s.h(s.workspaceIntegrationSettings("discord")))
-	mux.HandleFunc("PUT /workspaces/{workspaceId}/discord-settings", s.h(s.saveWorkspaceIntegrationSettings("discord")))
-	mux.HandleFunc("GET /workspaces/{workspaceId}/scim", s.h(s.workspaceSCIM))
-	mux.HandleFunc("PATCH /workspaces/{workspaceId}/scim", s.h(s.saveWorkspaceSCIM))
-	mux.HandleFunc("POST /workspaces/{workspaceId}/scim/token", s.h(s.godScimToken))
-	mux.HandleFunc("GET /workspaces/{workspaceId}/scim/groups", s.h(s.godScimGroups))
-	mux.HandleFunc("GET /workspaces/{workspaceId}/scim/projects", s.h(s.godScimProjects))
-	mux.HandleFunc("PUT /workspaces/{workspaceId}/scim/groups/{groupId}/mappings", s.h(s.godScimMappings))
 
 	// issue extras
 	mux.HandleFunc("GET /issues/{issueId}/timeline/items", s.h(s.issueTimelineItems))
@@ -316,26 +232,77 @@ func (s *Server) registerMisc(mux *http.ServeMux) {
 	mux.HandleFunc("GET /issues/{issueId}/development/repositories/{repositoryId}/branches", s.h(s.issueDevBranches))
 	mux.HandleFunc("GET /issues/{issueId}/development/repositories/{repositoryId}/pull-requests", s.h(s.issueDevPullRequests))
 	mux.HandleFunc("POST /issues/{issueId}/actions/{actionId}", s.h(s.applyIssueAction))
-	mux.HandleFunc("GET /imports/{importId}", s.h(s.getImportJob))
-	mux.HandleFunc("POST /imports/{importId}/confirm", s.h(s.importJobAction("resume")))
-	mux.HandleFunc("POST /imports/{importId}/cancel", s.h(s.importJobAction("cancel")))
-	mux.HandleFunc("GET /import-jobs/{id}", s.h(s.getImportJob))
-	mux.HandleFunc("POST /import-jobs/{id}/{action}", s.h(s.importJobAction("")))
 }
 
 // ---------------- notifications ----------------
+
+func notificationQueryFromRequest(r *http.Request) store.NotificationQuery {
+	q := r.URL.Query()
+	nq := store.NotificationQuery{
+		Limit:          queryInt(r, "limit", 30),
+		FromUserID:     strings.TrimSpace(q.Get("from")),
+		IncludeRead:    q.Get("includeRead") != "false",
+		IncludeSnoozed: q.Get("includeSnoozed") == "true",
+	}
+	if raw := q.Get("cursor"); raw != "" {
+		var cur struct {
+			TS string `json:"ts"`
+			ID int    `json:"id"`
+		}
+		if err := json.Unmarshal([]byte(raw), &cur); err == nil && cur.ID > 0 {
+			if ts, err := time.Parse(time.RFC3339Nano, cur.TS); err == nil {
+				nq.CursorTs = &ts
+				nq.CursorID = cur.ID
+			}
+		}
+	}
+	if v := q.Get("types"); v != "" {
+		for _, part := range strings.Split(v, ",") {
+			part = strings.TrimSpace(part)
+			if part != "" {
+				nq.Types = append(nq.Types, part)
+			}
+		}
+	}
+	if v := q.Get("projectId"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			nq.ProjectID = &n
+		}
+	}
+	for _, part := range strings.Split(q.Get("projectIds"), ",") {
+		if n, err := strconv.Atoi(strings.TrimSpace(part)); err == nil && n > 0 {
+			nq.ProjectIDs = append(nq.ProjectIDs, n)
+		}
+	}
+	for _, part := range strings.Split(q.Get("teamIds"), ",") {
+		if n, err := strconv.Atoi(strings.TrimSpace(part)); err == nil && n > 0 {
+			nq.TeamIDs = append(nq.TeamIDs, n)
+		}
+	}
+	if v := q.Get("workspaceId"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			nq.WorkspaceID = &n
+		}
+	}
+	if q.Get("unread") == "1" || q.Get("unread") == "true" {
+		nq.UnreadOnly = true
+	}
+	return nq
+}
 
 func (s *Server) listNotifications(w http.ResponseWriter, r *http.Request) error {
 	u, err := s.requireUser(r)
 	if err != nil {
 		return err
 	}
-	items, err := s.Store.Notifications(r.Context(), u.ID, queryBool(r, "unread"), queryInt(r, "limit", 50))
+	items, nextCursor, err := s.Store.InboxNotifications(r.Context(), u.ID, notificationQueryFromRequest(r))
 	if err != nil {
 		return err
 	}
-	unread, _ := s.Store.UnreadNotificationCount(r.Context(), u.ID)
-	return s.ok(w, map[string]any{"notifications": items, "unread": unread})
+	if items == nil {
+		items = []map[string]any{}
+	}
+	return s.ok(w, map[string]any{"items": items, "nextCursor": nextCursor})
 }
 
 func (s *Server) unreadNotifications(w http.ResponseWriter, r *http.Request) error {
@@ -343,11 +310,11 @@ func (s *Server) unreadNotifications(w http.ResponseWriter, r *http.Request) err
 	if err != nil {
 		return err
 	}
-	n, err := s.Store.UnreadNotificationCount(r.Context(), u.ID)
+	n, err := s.Store.UnreadNotificationsCount(r.Context(), u.ID, notificationQueryFromRequest(r))
 	if err != nil {
 		return err
 	}
-	return s.ok(w, map[string]any{"count": n})
+	return s.ok(w, map[string]any{"unread": n})
 }
 
 func (s *Server) readNotification(w http.ResponseWriter, r *http.Request) error {
@@ -367,10 +334,14 @@ func (s *Server) readNotification(w http.ResponseWriter, r *http.Request) error 
 	if in.Read != nil {
 		read = *in.Read
 	}
+	if !s.Store.NotificationExistsForUser(r.Context(), id, u.ID) {
+		return notFound("Notification not found")
+	}
 	if err := s.Store.MarkNotificationRead(r.Context(), id, u.ID, read); err != nil {
 		return err
 	}
-	return s.ok(w, map[string]any{"ok": true})
+	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
 func (s *Server) snoozeNotification(w http.ResponseWriter, r *http.Request) error {
@@ -383,22 +354,43 @@ func (s *Server) snoozeNotification(w http.ResponseWriter, r *http.Request) erro
 		return err
 	}
 	var in struct {
-		Until   *time.Time `json:"until"`
-		Minutes int        `json:"minutes"`
+		Until   *string `json:"until"`
+		Minutes int     `json:"minutes"`
 	}
 	if err := decodeJSON(r, &in); err != nil {
 		return err
 	}
-	until := time.Now().Add(time.Hour)
-	if in.Until != nil {
-		until = *in.Until
-	} else if in.Minutes > 0 {
-		until = time.Now().Add(time.Duration(in.Minutes) * time.Minute)
+	if !s.Store.NotificationExistsForUser(r.Context(), id, u.ID) {
+		return notFound("Notification not found")
+	}
+	if in.Until == nil || strings.TrimSpace(*in.Until) == "" {
+		if in.Minutes > 0 {
+			until := time.Now().Add(time.Duration(in.Minutes) * time.Minute)
+			if err := s.Store.SnoozeNotification(r.Context(), id, u.ID, until); err != nil {
+				return err
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return nil
+		}
+		if err := s.Store.ClearNotificationSnooze(r.Context(), id, u.ID); err != nil {
+			return err
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return nil
+	}
+	until, err := time.Parse(time.RFC3339Nano, *in.Until)
+	if err != nil {
+		if t2, e2 := time.Parse(time.RFC3339, *in.Until); e2 == nil {
+			until = t2
+		} else {
+			return badRequest("Invalid snooze time")
+		}
 	}
 	if err := s.Store.SnoozeNotification(r.Context(), id, u.ID, until); err != nil {
 		return err
 	}
-	return s.ok(w, map[string]any{"ok": true, "until": until})
+	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
 func (s *Server) readAllNotifications(w http.ResponseWriter, r *http.Request) error {
@@ -406,10 +398,30 @@ func (s *Server) readAllNotifications(w http.ResponseWriter, r *http.Request) er
 	if err != nil {
 		return err
 	}
-	if err := s.Store.MarkAllNotificationsRead(r.Context(), u.ID); err != nil {
+	var body struct {
+		ProjectID      *int     `json:"projectId"`
+		ProjectIDs     []int    `json:"projectIds"`
+		TeamIDs        []int    `json:"teamIds"`
+		WorkspaceID    *int     `json:"workspaceId"`
+		Types          []string `json:"types"`
+		From           string   `json:"from"`
+		IncludeRead    *bool    `json:"includeRead"`
+		IncludeSnoozed *bool    `json:"includeSnoozed"`
+	}
+	_ = decodeJSON(r, &body)
+	q := store.NotificationQuery{ProjectID: body.ProjectID, ProjectIDs: body.ProjectIDs, TeamIDs: body.TeamIDs,
+		WorkspaceID: body.WorkspaceID, Types: body.Types, FromUserID: body.From, IncludeRead: true, IncludeSnoozed: true}
+	if body.IncludeRead != nil {
+		q.IncludeRead = *body.IncludeRead
+	}
+	if body.IncludeSnoozed != nil {
+		q.IncludeSnoozed = *body.IncludeSnoozed
+	}
+	count, err := s.Store.MarkNotificationsRead(r.Context(), u.ID, q)
+	if err != nil {
 		return err
 	}
-	return s.ok(w, map[string]any{"ok": true})
+	return s.ok(w, map[string]any{"count": count})
 }
 
 func (s *Server) deleteNotification(w http.ResponseWriter, r *http.Request) error {
@@ -421,10 +433,14 @@ func (s *Server) deleteNotification(w http.ResponseWriter, r *http.Request) erro
 	if err != nil {
 		return err
 	}
+	if !s.Store.NotificationExistsForUser(r.Context(), id, u.ID) {
+		return notFound("Notification not found")
+	}
 	if err := s.Store.DeleteNotification(r.Context(), id, u.ID); err != nil {
 		return err
 	}
-	return s.ok(w, map[string]any{"ok": true})
+	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
 func (s *Server) clearNotifications(w http.ResponseWriter, r *http.Request) error {
@@ -432,10 +448,31 @@ func (s *Server) clearNotifications(w http.ResponseWriter, r *http.Request) erro
 	if err != nil {
 		return err
 	}
-	if err := s.Store.ClearNotifications(r.Context(), u.ID); err != nil {
+	q := r.URL.Query()
+	scope := q.Get("scope")
+	if scope == "" {
+		scope = "read"
+	}
+	nq := notificationQueryFromRequest(r)
+	nq.IncludeRead = q.Get("includeRead") != "false"
+	nq.IncludeSnoozed = q.Get("includeSnoozed") != "false"
+	if rawTypes := q.Get("types"); rawTypes != "" {
+		for _, part := range strings.Split(rawTypes, ",") {
+			part = strings.TrimSpace(part)
+			if part != "" {
+				switch part {
+				case "assigned", "mentioned", "commented", "state_changed", "reacted", "join_request":
+				default:
+					return badRequest("Invalid notification type")
+				}
+			}
+		}
+	}
+	count, err := s.Store.DeleteNotificationsByScope(r.Context(), u.ID, scope, nq)
+	if err != nil {
 		return err
 	}
-	return s.ok(w, map[string]any{"ok": true})
+	return s.ok(w, map[string]any{"count": count})
 }
 
 // ---------------- webhooks ----------------
@@ -476,8 +513,8 @@ func (s *Server) createWebhook(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeJSON(r, &in); err != nil {
 		return err
 	}
-	if !strings.HasPrefix(in.URL, "http://") && !strings.HasPrefix(in.URL, "https://") {
-		return badRequest("Enter a valid webhook URL")
+	if err := validateOutboundWebhookURL(r, in.URL); err != nil {
+		return err
 	}
 	secret := in.Secret
 	if secret == "" {
@@ -491,6 +528,11 @@ func (s *Server) createWebhook(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	return s.created(w, map[string]any{"webhook": wb, "secret": secret})
+}
+
+func validateOutboundWebhookURL(r *http.Request, raw string) error {
+	_, err := validateOutboundHTTPURL(r.Context(), raw, false, false)
+	return err
 }
 
 func (s *Server) webhookProject(r *http.Request) (*store.Webhook, *store.Project, error) {
@@ -514,11 +556,23 @@ func (s *Server) webhookDeliveries(w http.ResponseWriter, r *http.Request) error
 	if err != nil {
 		return err
 	}
-	items, err := s.Store.WebhookDeliveries(r.Context(), wb.ID, queryInt(r, "limit", 50))
+	cursor := queryInt(r, "cursor", 0)
+	if cursor == 0 {
+		cursor = queryInt(r, "before", 0)
+	}
+	var before *int
+	if cursor > 0 {
+		before = &cursor
+	}
+	items, next, err := s.Store.WebhookDeliveriesPage(r.Context(), wb.ID, before, queryInt(r, "limit", 50))
 	if err != nil {
 		return err
 	}
-	return s.ok(w, items)
+	var nextCursor any
+	if next != nil {
+		nextCursor = *next
+	}
+	return s.ok(w, map[string]any{"items": items, "nextCursor": nextCursor})
 }
 
 func (s *Server) updateWebhook(w http.ResponseWriter, r *http.Request) error {
@@ -535,6 +589,9 @@ func (s *Server) updateWebhook(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	if in.URL != nil {
+		if err := validateOutboundWebhookURL(r, *in.URL); err != nil {
+			return err
+		}
 		wb.URL = *in.URL
 	}
 	if in.Events != nil {
@@ -582,7 +639,57 @@ func (s *Server) githubWebhook(w http.ResponseWriter, r *http.Request) error {
 	if err != nil || !wb.IsActive {
 		return notFound("Webhook not found")
 	}
-	return s.ok(w, map[string]any{"ok": true, "received": true})
+	body, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+	if err != nil {
+		return badRequest("could not read webhook body")
+	}
+	if err := verifyWebhookSignature(r, wb.Secret, body); err != nil {
+		return err
+	}
+	deliveryID := firstNonEmpty(r.Header.Get("X-GitHub-Delivery"), r.Header.Get("X-Gitlab-Event-UUID"),
+		r.Header.Get("X-Gitea-Delivery"), r.Header.Get("X-Forgejo-Delivery"))
+	if deliveryID != "" {
+		claimed, err := s.Store.ClaimGitDelivery(r.Context(), wb.ProjectID, deliveryID)
+		if err != nil {
+			return err
+		}
+		if !claimed {
+			return s.ok(w, map[string]any{"ok": true, "received": true, "duplicate": true})
+		}
+	}
+	event := firstNonEmpty(r.Header.Get("X-GitHub-Event"), r.Header.Get("X-Gitlab-Event"),
+		r.Header.Get("X-Gitea-Event"), r.Header.Get("X-Forgejo-Event"))
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil {
+		if deliveryID != "" {
+			_ = s.Store.ReleaseGitDelivery(r.Context(), wb.ProjectID, deliveryID)
+		}
+		return badRequest("Invalid JSON payload")
+	}
+	provider := detectGitProvider(r)
+	if provider == "" {
+		if deliveryID != "" {
+			_ = s.Store.ReleaseGitDelivery(r.Context(), wb.ProjectID, deliveryID)
+		}
+		return badRequest("Unknown provider")
+	}
+	project, err := s.Store.ProjectByID(r.Context(), wb.ProjectID)
+	if err != nil {
+		if deliveryID != "" {
+			_ = s.Store.ReleaseGitDelivery(r.Context(), wb.ProjectID, deliveryID)
+		}
+		return notFound("Webhook not found")
+	}
+	settings := map[string]any{"enabled": wb.IsActive, "secret": wb.Secret}
+	processed, err := s.handleGitWebhookPayload(r, wb.ProjectID, project.Key, provider, event,
+		payloadRepo(payload), settings, payload)
+	if err != nil {
+		if deliveryID != "" {
+			_ = s.Store.ReleaseGitDelivery(r.Context(), wb.ProjectID, deliveryID)
+		}
+		return err
+	}
+	return s.ok(w, map[string]any{"ok": true, "received": true, "event": event, "processed": processed})
 }
 
 // ---------------- boards ----------------
@@ -611,6 +718,9 @@ func (s *Server) createBoard(w http.ResponseWriter, r *http.Request) error {
 	ws, err := s.workspace(r)
 	if err != nil {
 		return err
+	}
+	if !s.canAccessWorkspace(r, u, ws) {
+		return forbidden("You may not create a board in this workspace")
 	}
 	var in struct {
 		Name       string `json:"name"`
@@ -656,6 +766,14 @@ func (s *Server) workspaceOrNil(r *http.Request) *store.Workspace {
 		return nil
 	}
 	return ws
+}
+
+func (s *Server) getBoard(w http.ResponseWriter, r *http.Request) error {
+	b, err := s.boardForRequest(r)
+	if err != nil {
+		return err
+	}
+	return s.ok(w, b)
 }
 
 func (s *Server) updateBoard(w http.ResponseWriter, r *http.Request) error {
@@ -788,11 +906,11 @@ func (s *Server) publishView(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	token := randomToken(24)
-	if err := s.Store.ShareView(r.Context(), v.ID, &token); err != nil {
+	out, err := s.enableViewShare(r, v, nil, jsonOpt[string]{})
+	if err != nil {
 		return err
 	}
-	return s.ok(w, map[string]any{"token": token, "url": "/share/view/" + token})
+	return s.ok(w, out)
 }
 
 func (s *Server) unshareView(w http.ResponseWriter, r *http.Request) error {
@@ -800,10 +918,11 @@ func (s *Server) unshareView(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if err := s.Store.ShareView(r.Context(), v.ID, nil); err != nil {
+	if err := s.Store.ShareView(r.Context(), v.ID, nil, false, nil); err != nil {
 		return err
 	}
-	return s.ok(w, map[string]any{"ok": true})
+	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
 // ---------------- shares ----------------
@@ -813,10 +932,17 @@ func (s *Server) projectShares(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	u, err := s.requireUser(r)
+	if err != nil {
+		return err
+	}
 	shares, err := s.Store.ProjectShares(r.Context(), p.ID)
 	if err != nil {
 		return err
 	}
+	// The public shares page reads canRevoke before it lists anything.
+	canManage := s.canManageProject(r, u, p)
+	shares["canRevoke"] = map[string]bool{"issues": canManage, "views": canManage, "documents": canManage}
 	return s.ok(w, shares)
 }
 
@@ -825,18 +951,19 @@ func (s *Server) clearProjectShares(w http.ResponseWriter, r *http.Request) erro
 	if err != nil {
 		return err
 	}
-	if err := s.Store.ClearProjectShares(r.Context(), p.ID); err != nil {
+	revoked, err := s.Store.ClearProjectShares(r.Context(), p.ID)
+	if err != nil {
 		return err
 	}
-	return s.ok(w, map[string]any{"ok": true})
+	return s.ok(w, map[string]any{"revoked": revoked})
 }
 
 func (s *Server) issueShareDocuments(w http.ResponseWriter, r *http.Request) error {
-	if _, _, err := s.resolveIssue(r); err != nil {
+	x, _, err := s.resolveIssue(r)
+	if err != nil {
 		return err
 	}
-	issueID, _ := pathInt(r, "issueId")
-	docs, err := s.Store.DocumentsForIssue(r.Context(), issueID)
+	docs, err := s.Store.IssueDocumentShares(r.Context(), x.ID)
 	if err != nil {
 		return err
 	}
@@ -848,9 +975,11 @@ func (s *Server) publicIssue(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return notFound("Issue not found")
 	}
-	labels, _ := s.Store.IssueLabels(r.Context(), x.ID)
-	comments, _ := s.Store.IssueFeed(r.Context(), x.ID, 200)
-	return s.ok(w, map[string]any{"issue": x, "labels": labels, "comments": comments})
+	bundle, err := s.publicIssueBundle(r, x, x.ShareExtended, true, nil)
+	if err != nil {
+		return err
+	}
+	return s.ok(w, bundle)
 }
 
 func (s *Server) publicIssueSub(w http.ResponseWriter, r *http.Request) error {
@@ -866,25 +995,40 @@ func (s *Server) publicIssueSub(w http.ResponseWriter, r *http.Request) error {
 	if err != nil || sub.ProjectID != x.ProjectID {
 		return notFound("Issue not found")
 	}
-	return s.ok(w, sub)
+	bundle, err := s.publicIssueBundle(r, sub, x.ShareExtended, false, nil)
+	if err != nil {
+		return err
+	}
+	return s.ok(w, bundle)
 }
 
 func (s *Server) publicDocumentIssue(w http.ResponseWriter, r *http.Request) error {
-	d, err := s.Store.DocumentByShareToken(r.Context(), r.PathValue("token"))
+	bundle, err := s.sharedDocumentBundle(r, r.PathValue("token"), 0)
 	if err != nil {
-		return notFound("Document not found")
+		return err
 	}
 	id, err := pathInt(r, "issueId")
 	if err != nil {
 		return err
 	}
-	linked, _ := s.Store.LinkedDocumentIssues(r.Context(), d.ID)
-	for _, x := range linked {
-		if x.ID == id {
-			return s.ok(w, x)
+	named := map[int]bool{}
+	if list, ok := bundle["issues"].([]map[string]any); ok {
+		for _, m := range list {
+			named[shareInt(m["id"])] = true
 		}
 	}
-	return notFound("Issue not found")
+	if !named[id] {
+		return notFound("Issue not found")
+	}
+	x, err := s.Store.IssueByID(r.Context(), id)
+	if err != nil {
+		return notFound("Issue not found")
+	}
+	out, err := s.publicIssueBundle(r, x, false, false, named)
+	if err != nil {
+		return err
+	}
+	return s.ok(w, out)
 }
 
 func (s *Server) publicView(w http.ResponseWriter, r *http.Request) error {
@@ -896,12 +1040,11 @@ func (s *Server) publicView(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return notFound("View not found")
 	}
-	filter := issueFilterFromQuery(r, p)
-	issues, err := s.Store.ListIssues(r.Context(), filter)
+	bundle, err := s.publicViewBundle(r, v, p)
 	if err != nil {
 		return err
 	}
-	return s.ok(w, map[string]any{"view": v, "project": p, "issues": issues})
+	return s.ok(w, bundle)
 }
 
 func (s *Server) publicViewIssue(w http.ResponseWriter, r *http.Request) error {
@@ -909,15 +1052,34 @@ func (s *Server) publicViewIssue(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return notFound("View not found")
 	}
+	p, err := s.Store.ProjectByID(r.Context(), v.ProjectID)
+	if err != nil {
+		return notFound("View not found")
+	}
 	id, err := pathInt(r, "issueId")
 	if err != nil {
 		return err
 	}
-	x, err := s.Store.IssueByID(r.Context(), id)
-	if err != nil || x.ProjectID != v.ProjectID {
+	issues, err := s.sharedViewIssues(r.Context(), v, p)
+	if err != nil {
+		return err
+	}
+	shown := map[int]bool{}
+	var found *store.IssueWithMeta
+	for i := range issues {
+		shown[issues[i].ID] = true
+		if issues[i].ID == id {
+			found = &issues[i]
+		}
+	}
+	if found == nil {
 		return notFound("Issue not found")
 	}
-	return s.ok(w, x)
+	bundle, err := s.publicIssueBundle(r, found, v.ShareExtended, false, shown)
+	if err != nil {
+		return err
+	}
+	return s.ok(w, bundle)
 }
 
 func (s *Server) publicViewCalendar(w http.ResponseWriter, r *http.Request) error {
@@ -929,7 +1091,7 @@ func (s *Server) publicViewCalendar(w http.ResponseWriter, r *http.Request) erro
 	if err != nil {
 		return notFound("View not found")
 	}
-	issues, _ := s.Store.ListIssues(r.Context(), issueFilterFromQuery(r, p))
+	issues, _ := s.sharedViewIssues(r.Context(), v, p)
 	if issues == nil {
 		issues = []store.IssueWithMeta{}
 	}
@@ -963,16 +1125,64 @@ func (s *Server) rawAttachment(w http.ResponseWriter, r *http.Request) error {
 func (s *Server) viewAttachment(w http.ResponseWriter, r *http.Request) error {
 	a, key, err := s.Store.AttachmentByPublicID(r.Context(), r.PathValue("publicId"))
 	if err != nil {
-		a, key, err = s.Store.DocumentAssetByPublicID(r.Context(), r.PathValue("publicId"))
-	}
-	if err != nil {
-		return notFound("Attachment not found")
+		da, dk, derr := s.Store.DocumentAssetByPublicID(r.Context(), r.PathValue("publicId"))
+		if derr != nil {
+			return notFound("Attachment not found")
+		}
+		return s.serveBlob(w, r, dk, da.Filename, da.ContentType, true)
 	}
 	return s.serveBlob(w, r, key, a.Filename, a.ContentType, true)
 }
 
-func (s *Server) renameAttachment(w http.ResponseWriter, r *http.Request) error {
-	return s.ok(w, map[string]any{"ok": true})
+// replaceAttachment swaps the bytes behind an attachment, keeping its public
+// id and so its URL: an edited image stays the same attachment and every embed
+// of it shows the new version. The row moves to the new object before the old
+// one is dropped; a failed object delete only orphans bytes.
+func (s *Server) replaceAttachment(w http.ResponseWriter, r *http.Request) error {
+	publicID := r.PathValue("publicId")
+	existing, oldKey, err := s.Store.AttachmentByPublicID(r.Context(), publicID)
+	if err != nil {
+		return notFound("Attachment not found")
+	}
+	x, err := s.Store.IssueByID(r.Context(), existing.IssueID)
+	if err != nil {
+		return notFound("Attachment not found")
+	}
+	if _, _, _, err := s.projectByID(r, x.ProjectID); err != nil {
+		return err
+	}
+	if err := r.ParseMultipartForm(maxAttachment); err != nil {
+		return badRequest("Upload a file up to 25 MB")
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		return badRequest("No file uploaded (form field \"file\")")
+	}
+	defer file.Close()
+	filename := strings.TrimSpace(header.Filename)
+	if filename == "" {
+		filename = existing.Filename
+	}
+	ct := header.Header.Get("Content-Type")
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	key, size, err := s.Storage.Save(file, filename)
+	if err != nil {
+		return err
+	}
+	if size == 0 {
+		_ = s.Storage.Delete(key)
+		return badRequest("Uploaded file is empty")
+	}
+	att, err := s.Store.ReplaceAttachmentContent(r.Context(), publicID, key, filename, ct, size)
+	if err != nil {
+		// The row still points at the old object: drop the new bytes.
+		_ = s.Storage.Delete(key)
+		return err
+	}
+	_ = s.Storage.Delete(oldKey)
+	return s.ok(w, att)
 }
 
 func (s *Server) rawInitiativeAttachment(w http.ResponseWriter, r *http.Request) error {
@@ -984,6 +1194,19 @@ func (s *Server) rawInitiativeAttachment(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) deleteInitiativeAttachment(w http.ResponseWriter, r *http.Request) error {
+	a, _, err := s.Store.InitiativeAttachmentByPublicID(r.Context(), r.PathValue("publicId"))
+	if err != nil {
+		return notFound("Attachment not found")
+	}
+	x, err := s.Store.InitiativeByID(r.Context(), a.IssueID)
+	if err != nil {
+		return notFound("Attachment not found")
+	}
+	// Deleting needs the same access the initiative read does; the unguessable
+	// public id alone is not a capability to remove data.
+	if _, _, _, err := s.projectByID(r, x.ProjectID); err != nil {
+		return err
+	}
 	key, err := s.Store.DeleteInitiativeAttachment(r.Context(), r.PathValue("publicId"))
 	if err != nil {
 		return notFound("Attachment not found")
@@ -994,13 +1217,25 @@ func (s *Server) deleteInitiativeAttachment(w http.ResponseWriter, r *http.Reque
 
 func (s *Server) avatarRaw(w http.ResponseWriter, r *http.Request) error {
 	id := r.PathValue("id")
+	if s.serveOrgAvatar(w, r, id) {
+		return nil
+	}
 	u, err := s.Store.UserByID(r.Context(), id)
 	if err != nil || u.Image == nil || *u.Image == "" {
 		http.Redirect(w, r, "/static/avatar.svg", http.StatusFound)
 		return nil
 	}
 	img := *u.Image
-	if strings.HasPrefix(img, "data:") || strings.HasPrefix(img, "http") {
+	if strings.HasPrefix(img, "data:") || strings.HasPrefix(img, "http://") || strings.HasPrefix(img, "https://") {
+		http.Redirect(w, r, img, http.StatusFound)
+		return nil
+	}
+	if strings.HasPrefix(img, "/") {
+		// Already a public path. Never redirect back into this same route.
+		if img == r.URL.Path || strings.HasPrefix(img, "/avatars/"+id+"/") {
+			http.Redirect(w, r, "/static/avatar.svg", http.StatusFound)
+			return nil
+		}
 		http.Redirect(w, r, img, http.StatusFound)
 		return nil
 	}
@@ -1010,7 +1245,20 @@ func (s *Server) avatarRaw(w http.ResponseWriter, r *http.Request) error {
 		return nil
 	}
 	defer f.Close()
+	if ct == "" || ct == "application/octet-stream" {
+		head := make([]byte, 512)
+		n, _ := io.ReadFull(f, head)
+		ct = http.DetectContentType(head[:n])
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			http.Redirect(w, r, "/static/avatar.svg", http.StatusFound)
+			return nil
+		}
+	}
 	w.Header().Set("Content-Type", ct)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	// The URL is stable per user, so it must not be cached as immutable: a new
+	// upload replaces the bytes behind it.
+	w.Header().Set("Cache-Control", "private, max-age=0, must-revalidate")
 	http.ServeContent(w, r, "avatar", time.Now(), f)
 	return nil
 }
@@ -1020,23 +1268,7 @@ func (s *Server) uploadAvatar(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if err := r.ParseMultipartForm(maxAttachment); err != nil {
-		return badRequest("Choose an image up to 25 MB")
-	}
-	file, header, err := r.FormFile("file")
-	if err != nil {
-		return badRequest("Choose an image")
-	}
-	defer file.Close()
-	key, _, err := s.Storage.Save(file, header.Filename)
-	if err != nil {
-		return err
-	}
-	u.Image = &key
-	if err := s.Store.UpdateUser(r.Context(), u); err != nil {
-		return err
-	}
-	return s.ok(w, map[string]any{"image": key, "url": "/avatars/" + u.ID + "/raw"})
+	return s.saveAvatar(w, r, u)
 }
 
 func (s *Server) deleteAvatar(w http.ResponseWriter, r *http.Request) error {
@@ -1044,11 +1276,11 @@ func (s *Server) deleteAvatar(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	u.Image = nil
-	if err := s.Store.UpdateUser(r.Context(), u); err != nil {
+	if err := s.clearAvatar(r, u); err != nil {
 		return err
 	}
-	return s.ok(w, map[string]any{"ok": true})
+	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
 func (s *Server) getChatAttachment(w http.ResponseWriter, r *http.Request) error {
@@ -1117,17 +1349,61 @@ func (s *Server) updateAccountPreferences(w http.ResponseWriter, r *http.Request
 	return s.ok(w, prefs)
 }
 
+func notificationEventDefaults(enabled bool) map[string]any {
+	return map[string]any{
+		"assigned": enabled, "mentioned": enabled, "commented": enabled,
+		"state_changed": enabled, "reacted": enabled,
+	}
+}
+
+func notificationDefaultsMap(saved map[string]any) map[string]any {
+	events := func(key string) map[string]any {
+		if m, ok := saved[key].(map[string]any); ok {
+			out := notificationEventDefaults(true)
+			for k, v := range m {
+				out[k] = v
+			}
+			return out
+		}
+		return notificationEventDefaults(true)
+	}
+	return map[string]any{
+		"emailEvents":    events("emailEvents"),
+		"telegramEvents": events("telegramEvents"),
+		"slackEvents":    events("slackEvents"),
+		"discordEvents":  events("discordEvents"),
+		"pushEvents":     events("pushEvents"),
+	}
+}
+
+func notificationPrefsShape(saved map[string]any) map[string]any {
+	return map[string]any{
+		"defaults": notificationDefaultsMap(saved),
+		"projects": []any{},
+	}
+}
+
 func (s *Server) accountNotificationPreferences(w http.ResponseWriter, r *http.Request) error {
 	u, err := s.requireUser(r)
 	if err != nil {
 		return err
 	}
-	prefs, _ := s.Store.UserPreference(r.Context(), u.ID)
-	out, _ := prefs["notifications"].(map[string]any)
-	if out == nil {
-		out = map[string]any{"inApp": true, "email": true, "mentions": true, "assignments": true}
+	saved := s.Store.UserNotificationDefaults(r.Context(), u.ID)
+	projects, _ := s.Store.UserProjectNotificationPreferences(r.Context(), u.ID)
+	outProjects := []map[string]any{}
+	for _, p := range projects {
+		var prefs any
+		if p.Preferences != nil {
+			prefs = p.Preferences
+		}
+		outProjects = append(outProjects, map[string]any{
+			"id": p.ID, "name": p.Name,
+			"team":        map[string]any{"id": p.TeamID, "name": p.TeamName},
+			"slackTeamId": p.SlackTeamID, "discord": p.Discord,
+			"preferences": prefs,
+		})
 	}
-	return s.ok(w, out)
+	return s.ok(w, map[string]any{"defaults": notificationDefaultsMap(saved), "projects": outProjects})
 }
 
 func (s *Server) updateAccountNotificationPreferences(w http.ResponseWriter, r *http.Request) error {
@@ -1135,17 +1411,49 @@ func (s *Server) updateAccountNotificationPreferences(w http.ResponseWriter, r *
 	if err != nil {
 		return err
 	}
-	var in map[string]any
+	var in struct {
+		Defaults      map[string]any `json:"defaults"`
+		ResetProjects bool           `json:"resetProjects"`
+		Projects      []struct {
+			ProjectID   int            `json:"projectId"`
+			Preferences map[string]any `json:"preferences"`
+		} `json:"projects"`
+	}
 	if err := decodeJSON(r, &in); err != nil {
 		return err
 	}
-	if err := s.Store.UpdateUserPreferences(r.Context(), u.ID, map[string]any{"notifications": in}); err != nil {
-		return err
+	saved := s.Store.UserNotificationDefaults(r.Context(), u.ID)
+	if in.Defaults != nil {
+		for _, k := range []string{"emailEvents", "telegramEvents", "slackEvents", "discordEvents", "pushEvents"} {
+			if v, ok := in.Defaults[k]; ok {
+				saved[k] = v
+			}
+		}
+		if err := s.Store.SaveUserNotificationDefaults(r.Context(), u.ID, saved); err != nil {
+			return err
+		}
 	}
-	return s.ok(w, in)
+	if in.ResetProjects {
+		if err := s.Store.ResetProjectNotificationPreferences(r.Context(), u.ID); err != nil {
+			return err
+		}
+	}
+	for _, pr := range in.Projects {
+		if pr.ProjectID <= 0 {
+			continue
+		}
+		if err := s.Store.SetProjectNotificationPreferences(r.Context(), u.ID, pr.ProjectID, pr.Preferences); err != nil {
+			return err
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
 func (s *Server) connectedApps(w http.ResponseWriter, r *http.Request) error {
+	if _, err := s.requireUser(r); err != nil {
+		return err
+	}
 	return s.ok(w, []any{})
 }
 
@@ -1213,19 +1521,30 @@ func (s *Server) myInvites(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	items, err := s.Store.InvitesForEmail(r.Context(), u.Email)
+	items, err := s.receivedInviteMaps(r, u.Email)
 	if err != nil {
 		return err
 	}
-	return s.ok(w, items)
+	page := queryInt(r, "page", 1)
+	pageSize := queryInt(r, "pageSize", 50)
+	total := len(items)
+	start := (page - 1) * pageSize
+	if start > total {
+		start = total
+	}
+	end := start + pageSize
+	if end > total {
+		end = total
+	}
+	return s.ok(w, webPage(items[start:end], total, page, pageSize))
 }
 
 func (s *Server) teamInviteInfo(w http.ResponseWriter, r *http.Request) error {
-	v, err := s.Store.InviteByToken(r.Context(), r.PathValue("token"))
+	m, err := s.inviteViewMap(r, r.PathValue("token"))
 	if err != nil {
-		return notFound("Invite not found")
+		return err
 	}
-	return s.ok(w, v)
+	return s.ok(w, m)
 }
 
 func (s *Server) acceptTeamInvite(w http.ResponseWriter, r *http.Request) error {
@@ -1233,7 +1552,7 @@ func (s *Server) acceptTeamInvite(w http.ResponseWriter, r *http.Request) error 
 	if err != nil {
 		return err
 	}
-	v, err := s.Store.InviteByToken(r.Context(), r.PathValue("token"))
+	v, err := s.Store.InviteContextByToken(r.Context(), r.PathValue("token"))
 	if err != nil || v.Status != "pending" {
 		return notFound("Invite not found")
 	}
@@ -1243,7 +1562,7 @@ func (s *Server) acceptTeamInvite(w http.ResponseWriter, r *http.Request) error 
 	if _, err := s.Store.RespondInvite(r.Context(), v.ID, u.ID, "accepted"); err != nil {
 		return err
 	}
-	return s.ok(w, map[string]any{"ok": true, "teamId": v.TeamID, "projectId": v.ProjectID})
+	return s.ok(w, acceptedInviteMap(v))
 }
 
 func (s *Server) rejectTeamInvite(w http.ResponseWriter, r *http.Request) error {
@@ -1319,6 +1638,9 @@ func (s *Server) inviteSearch(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) permissionCatalog(w http.ResponseWriter, r *http.Request) error {
+	if _, err := s.requireUser(r); err != nil {
+		return err
+	}
 	return s.ok(w, []map[string]any{
 		{"key": "project.read", "label": "View project"},
 		{"key": "project.write", "label": "Edit issues and documents"},
@@ -1333,18 +1655,61 @@ func (s *Server) linkPreviews(w http.ResponseWriter, r *http.Request) error {
 	return s.ok(w, []any{})
 }
 
+// embedSites answers the web proxy's CSP lookup, which reads `.origins` and
+// spreads it into the frame-ancestors directive. The setting is stored as a
+// bare list by older builds and as {origins:[...]} by god mode, so both are
+// normalized to the object shape the web app expects.
 func (s *Server) embedSites(w http.ResponseWriter, r *http.Request) error {
-	v, err := s.Store.Setting(r.Context(), "embed-sites")
-	if err != nil || v == nil {
-		return s.ok(w, []any{})
+	origins := []string{}
+	for _, key := range []string{"god:embed-sites", "embed-sites"} {
+		v, err := s.Store.Setting(r.Context(), key)
+		if err != nil || v == nil {
+			continue
+		}
+		var stored any
+		if json.Unmarshal(v, &stored) != nil {
+			continue
+		}
+		if m, ok := stored.(map[string]any); ok {
+			stored = m["origins"]
+		}
+		list, ok := stored.([]any)
+		if !ok {
+			continue
+		}
+		for _, item := range list {
+			if origin, ok := item.(string); ok && origin != "" {
+				origins = append(origins, origin)
+			}
+		}
+		break
 	}
-	var out any
-	_ = json.Unmarshal(v, &out)
-	return s.ok(w, out)
+	return s.ok(w, map[string]any{"origins": origins})
 }
 
 func (s *Server) syncRev(w http.ResponseWriter, r *http.Request) error {
-	return s.ok(w, map[string]any{"rev": time.Now().Unix(), "serverTime": time.Now().UTC()})
+	if _, err := s.requireUser(r); err != nil {
+		return err
+	}
+	raw := strings.TrimSpace(r.URL.Query().Get("scopes"))
+	if raw == "" {
+		return badRequest("scopes is required")
+	}
+	scopes := []string{}
+	for _, sc := range strings.Split(raw, ",") {
+		sc = strings.TrimSpace(sc)
+		if sc != "" {
+			scopes = append(scopes, sc)
+		}
+	}
+	if len(scopes) > 20 {
+		return badRequest("At most 20 scopes per request")
+	}
+	revs := map[string]string{}
+	for _, sc := range scopes {
+		revs[sc] = "0"
+	}
+	return s.ok(w, map[string]any{"revs": revs, "rev": time.Now().Unix(), "serverTime": time.Now().UTC()})
 }
 
 // ---------------- platform integration stubs ----------------
@@ -1410,12 +1775,21 @@ func (s *Server) platformUnlink(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) pushConfig(w http.ResponseWriter, r *http.Request) error {
-	key, _ := s.Store.Setting(r.Context(), "vapid-public-key")
-	var pub string
-	if key != nil {
-		_ = json.Unmarshal(key, &pub)
+	if _, err := s.requireUser(r); err != nil {
+		return err
 	}
-	return s.ok(w, map[string]any{"enabled": pub != "", "publicKey": pub})
+	pub := strings.TrimSpace(s.Cfg.VAPIDPublicKey)
+	if pub == "" {
+		key, _ := s.Store.Setting(r.Context(), "vapid-public-key")
+		if key != nil {
+			_ = json.Unmarshal(key, &pub)
+		}
+	}
+	var publicKey any
+	if pub != "" {
+		publicKey = pub
+	}
+	return s.ok(w, map[string]any{"enabled": pub != "", "publicKey": publicKey})
 }
 
 func (s *Server) pushSubscriptions(w http.ResponseWriter, r *http.Request) error {
@@ -1423,10 +1797,12 @@ func (s *Server) pushSubscriptions(w http.ResponseWriter, r *http.Request) error
 	if err != nil {
 		return err
 	}
-	prefs, _ := s.Store.UserPreference(r.Context(), u.ID)
-	subs, _ := prefs["pushSubscriptions"].([]any)
+	subs, err := s.Store.ListPushSubscriptions(r.Context(), u.ID)
+	if err != nil {
+		return err
+	}
 	if subs == nil {
-		subs = []any{}
+		subs = []store.PushSubscriptionRow{}
 	}
 	return s.ok(w, subs)
 }
@@ -1436,17 +1812,31 @@ func (s *Server) pushSubscribe(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	var in map[string]any
+	var in struct {
+		Endpoint string `json:"endpoint"`
+		Keys     struct {
+			P256dh string `json:"p256dh"`
+			Auth   string `json:"auth"`
+		} `json:"keys"`
+	}
 	if err := decodeJSON(r, &in); err != nil {
 		return err
 	}
-	prefs, _ := s.Store.UserPreference(r.Context(), u.ID)
-	subs, _ := prefs["pushSubscriptions"].([]any)
-	subs = append(subs, in)
-	if err := s.Store.UpdateUserPreferences(r.Context(), u.ID, map[string]any{"pushSubscriptions": subs}); err != nil {
-		return err
+	if strings.TrimSpace(in.Endpoint) == "" || in.Keys.P256dh == "" || in.Keys.Auth == "" {
+		return badRequest("Invalid push subscription")
 	}
-	return s.created(w, map[string]any{"ok": true})
+	pub := strings.TrimSpace(s.Cfg.VAPIDPublicKey)
+	if pub == "" {
+		key, _ := s.Store.Setting(r.Context(), "vapid-public-key")
+		if key != nil {
+			_ = json.Unmarshal(key, &pub)
+		}
+	}
+	saved, err := s.Store.SavePushSubscription(r.Context(), u.ID, in.Endpoint, in.Keys.P256dh, in.Keys.Auth, pub)
+	if err != nil {
+		return badRequest("Push subscription belongs to another account")
+	}
+	return s.created(w, saved)
 }
 
 func (s *Server) pushUnsubscribe(w http.ResponseWriter, r *http.Request) error {
@@ -1454,19 +1844,68 @@ func (s *Server) pushUnsubscribe(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if err := s.Store.UpdateUserPreferences(r.Context(), u.ID, map[string]any{"pushSubscriptions": []any{}}); err != nil {
+	var in struct {
+		Endpoint string `json:"endpoint"`
+	}
+	if err := decodeJSON(r, &in); err != nil {
 		return err
 	}
-	return s.ok(w, map[string]any{"ok": true})
+	if strings.TrimSpace(in.Endpoint) == "" {
+		return badRequest("endpoint is required")
+	}
+	if err := s.Store.DeletePushSubscription(r.Context(), u.ID, in.Endpoint); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
 // ---------------- docs + discovery ----------------
 
 func (s *Server) rootCheck(w http.ResponseWriter, r *http.Request) error {
+	// GET / is the mux's catch-all: only the root itself is a health check.
+	// Anything else that reached it is an unknown API path, which upstream
+	// answers with 404 rather than a 200 health payload.
+	if r.URL.Path != "/" {
+		return notFound("Not found")
+	}
 	return s.ok(w, map[string]any{"ok": true, "name": s.Cfg.AppName, "version": s.Cfg.Version})
 }
 
+// apiDocsVisible mirrors upstream's docs gate: the audience setting decides
+// whether every authenticated account may read the API docs or only instance
+// admins may.
+func (s *Server) apiDocsVisible(r *http.Request, u *store.User) bool {
+	audience := "everyone"
+	if raw, err := s.Store.Setting(r.Context(), "god:api-docs-settings"); err == nil && raw != nil {
+		var cfg map[string]any
+		if json.Unmarshal(raw, &cfg) == nil {
+			if v, ok := cfg["audience"].(string); ok && v != "" {
+				audience = v
+			}
+		}
+	}
+	return audience == "everyone" || (audience == "god" && (u.Role == "admin" || u.Role == "owner"))
+}
+
+// requireAPIDocs refuses an anonymous caller and an account the instance has
+// not opened the API docs to, as upstream does on /docs, /docs/json and the
+// better-auth reference pages.
+func (s *Server) requireAPIDocs(r *http.Request) error {
+	u, err := s.requireUser(r)
+	if err != nil {
+		return err
+	}
+	if !s.apiDocsVisible(r, u) {
+		return forbidden("The API docs are not open to you on this instance")
+	}
+	return nil
+}
+
 func (s *Server) apiDocs(w http.ResponseWriter, r *http.Request) error {
+	if err := s.requireAPIDocs(r); err != nil {
+		return err
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write([]byte(apiDocsHTML))
 	return nil
@@ -1479,6 +1918,9 @@ h1{font-size:26px}code{background:#1b1b20;padding:2px 6px;border-radius:5px}a{co
 <p>Authenticate with <code>x-api-key</code>, <code>Authorization: Bearer</code>, or a session cookie.</p></body></html>`
 
 func (s *Server) openapi(w http.ResponseWriter, r *http.Request) error {
+	if err := s.requireAPIDocs(r); err != nil {
+		return err
+	}
 	doc := map[string]any{
 		"openapi": "3.1.0",
 		"info":    map[string]any{"title": s.Cfg.AppName + " API", "version": s.Cfg.Version},
@@ -1542,7 +1984,9 @@ func (s *Server) protectedResource(w http.ResponseWriter, r *http.Request) error
 }
 
 func (s *Server) authCompat(w http.ResponseWriter, r *http.Request) error {
-	return s.ok(w, map[string]any{"ok": true})
+	// Only paths better-auth does not know reach this catch-all. Answering
+	// success for them would hide a typo or a removed endpoint.
+	return notFound("Not found")
 }
 
 func (s *Server) mcpGet(w http.ResponseWriter, r *http.Request) error {
@@ -1557,6 +2001,9 @@ func (s *Server) mcpDelete(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) mcpPost(w http.ResponseWriter, r *http.Request) error {
+	if _, err := s.requireUser(r); err != nil {
+		return err
+	}
 	var req struct {
 		JSONRPC string          `json:"jsonrpc"`
 		ID      any             `json:"id"`
@@ -1610,12 +2057,13 @@ func (s *Server) getGodSetting(key string) handlerFunc {
 		if _, err := s.requireAdmin(w, r); err != nil {
 			return err
 		}
-		raw, err := s.Store.Setting(r.Context(), "god:"+key)
-		if err != nil || raw == nil {
-			return s.ok(w, map[string]any{})
+		out := s.godSettingDefaults(key)
+		if raw, err := s.Store.Setting(r.Context(), "god:"+key); err == nil && raw != nil {
+			var saved any
+			if json.Unmarshal(raw, &saved) == nil {
+				out = mergeGodSettingDefaults(out, saved)
+			}
 		}
-		var out any
-		_ = json.Unmarshal(raw, &out)
 		return s.ok(w, out)
 	}
 }
@@ -1629,22 +2077,88 @@ func (s *Server) saveGodSetting(key string) handlerFunc {
 		if err := decodeJSON(r, &in); err != nil {
 			return err
 		}
-		if err := s.Store.SetSetting(r.Context(), "god:"+key, in); err != nil {
+		// The web app sends a patch: merge it over what is stored so fields it
+		// left out (and secrets it never received) survive, and answer with the
+		// full shape it renders from.
+		out := s.godSettingDefaults(key)
+		if raw, err := s.Store.Setting(r.Context(), "god:"+key); err == nil && raw != nil {
+			var saved any
+			if json.Unmarshal(raw, &saved) == nil {
+				out = mergeGodSettingDefaults(out, saved)
+			}
+		}
+		out = mergeGodSettingDefaults(out, in)
+		if err := s.Store.SetSetting(r.Context(), "god:"+key, out); err != nil {
 			return err
 		}
-		return s.ok(w, in)
+		return s.ok(w, out)
 	}
+}
+
+// adminPage wraps an instance-admin list in the paged shape the god-mode
+// tables read: {items, total, page, pageSize}. "data" is kept as an alias for
+// clients written against the earlier wrapper.
+func adminPage[T any](all []T, page, pageSize int) map[string]any {
+	if page < 1 {
+		page = 1
+	}
+	if pageSize < 1 {
+		pageSize = 25
+	}
+	total := len(all)
+	start := (page - 1) * pageSize
+	if start > total {
+		start = total
+	}
+	end := start + pageSize
+	if end > total {
+		end = total
+	}
+	items := all[start:end]
+	return map[string]any{"items": items, "data": items, "total": total, "page": page, "pageSize": pageSize}
+}
+
+// instanceUser is one row of the god-mode account table: the stored user plus
+// the fields the instance user list reads.
+type instanceUser struct {
+	store.User
+	Providers    []string `json:"providers"`
+	ProjectCount int      `json:"projectCount"`
+	ActiveLock   *string  `json:"activeLock"`
 }
 
 func (s *Server) godUsers(w http.ResponseWriter, r *http.Request) error {
 	if _, err := s.requireAdmin(w, r); err != nil {
 		return err
 	}
+	ws, err := s.workspace(r)
+	if err != nil {
+		return err
+	}
 	users, err := s.Store.ListUsers(r.Context())
 	if err != nil {
 		return err
 	}
-	return s.ok(w, users)
+	kind := r.URL.Query().Get("kind")
+	out := make([]instanceUser, 0, len(users))
+	for _, u := range users {
+		if kind == "human" && u.IsAgent {
+			continue
+		}
+		if kind == "agent" && !u.IsAgent {
+			continue
+		}
+		providers := []string{}
+		if u.PasswordHash != nil {
+			providers = append(providers, "credential")
+		}
+		reachable, err := s.Store.ProjectsForUser(r.Context(), ws.ID, u.ID, false)
+		if err != nil {
+			return err
+		}
+		out = append(out, instanceUser{User: u, Providers: providers, ProjectCount: len(reachable)})
+	}
+	return s.ok(w, adminPage(out, queryInt(r, "page", 1), queryInt(r, "pageSize", 25)))
 }
 
 func (s *Server) godUser(w http.ResponseWriter, r *http.Request) error {
@@ -1655,7 +2169,7 @@ func (s *Server) godUser(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return notFound("User not found")
 	}
-	return s.ok(w, u)
+	return s.ok(w, publicUser(u))
 }
 
 func (s *Server) godUserActive(active bool) handlerFunc {
@@ -1709,7 +2223,7 @@ func (s *Server) godTeams(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	return s.ok(w, teams)
+	return s.ok(w, adminPage(teams, queryInt(r, "page", 1), queryInt(r, "pageSize", 25)))
 }
 
 func (s *Server) godTeam(w http.ResponseWriter, r *http.Request) error {
@@ -1731,7 +2245,22 @@ func (s *Server) godTeamMembers(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	return s.ok(w, members)
+	out := make([]map[string]any, 0, len(members))
+	for _, m := range members {
+		role := m.MemberRole
+		if role == "admin" {
+			role = "owner"
+		}
+		if m.User.IsAgent {
+			role = "agent"
+		}
+		out = append(out, map[string]any{
+			"userId": m.User.ID, "id": m.User.ID, "name": m.User.Name, "email": m.User.Email,
+			"image": m.User.Image, "role": role, "teamRole": role, "globalRole": m.User.Role,
+			"isAgent": m.User.IsAgent, "username": m.User.Username, "joinedAt": m.JoinedAt,
+		})
+	}
+	return s.ok(w, adminPage(out, queryInt(r, "page", 1), queryInt(r, "pageSize", 25)))
 }
 
 func (s *Server) godTeamProjects(w http.ResponseWriter, r *http.Request) error {
@@ -1742,7 +2271,7 @@ func (s *Server) godTeamProjects(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	return s.ok(w, projects)
+	return s.ok(w, adminPage(projects, queryInt(r, "page", 1), queryInt(r, "pageSize", 25)))
 }
 
 func (s *Server) godProjects(w http.ResponseWriter, r *http.Request) error {
@@ -1757,7 +2286,7 @@ func (s *Server) godProjects(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	return s.ok(w, projects)
+	return s.ok(w, adminPage(projects, queryInt(r, "page", 1), queryInt(r, "pageSize", 25)))
 }
 
 func (s *Server) godProject(w http.ResponseWriter, r *http.Request) error {
@@ -1844,6 +2373,9 @@ func (s *Server) godDeleteRole(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) godUpdates(w http.ResponseWriter, r *http.Request) error {
+	if _, err := s.requireAdmin(w, r); err != nil {
+		return err
+	}
 	return s.ok(w, map[string]any{"version": s.Cfg.Version, "updateAvailable": false, "releases": []any{}})
 }
 

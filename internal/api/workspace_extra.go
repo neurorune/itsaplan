@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/neurorune/itsaplan/internal/security"
 	"github.com/neurorune/itsaplan/internal/store"
 )
 
@@ -21,13 +22,41 @@ func (s *Server) listRoles(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	return s.ok(w, roles)
+	// /roles/options is every role as an array; /roles is a page.
+	if strings.HasSuffix(r.URL.Path, "/options") {
+		return s.ok(w, roles)
+	}
+	search := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("search")))
+	filtered := []store.Role{}
+	for _, role := range roles {
+		if search != "" && !strings.Contains(strings.ToLower(role.Name), search) {
+			continue
+		}
+		filtered = append(filtered, role)
+	}
+	page := queryInt(r, "page", 1)
+	pageSize := queryInt(r, "pageSize", 50)
+	total := len(filtered)
+	start := (page - 1) * pageSize
+	if start > total {
+		start = total
+	}
+	end := start + pageSize
+	if end > total {
+		end = total
+	}
+	return s.ok(w, webPage(filtered[start:end], total, page, pageSize))
 }
 
 func (s *Server) createRole(w http.ResponseWriter, r *http.Request) error {
 	team, _, err := s.team(r, mustInt(r.PathValue("teamId")))
 	if err != nil {
 		return err
+	}
+	if u, err := s.requireUser(r); err != nil {
+		return err
+	} else if !s.canManageTeam(r, u, team) {
+		return forbidden("Only team admins can change roles")
 	}
 	var in struct {
 		Name string         `json:"name"`
@@ -47,6 +76,22 @@ func (s *Server) createRole(w http.ResponseWriter, r *http.Request) error {
 	return s.created(w, role)
 }
 
+// requireRoleManage asserts the caller runs the team whose roles are changed.
+func (s *Server) requireRoleManage(r *http.Request) error {
+	team, _, err := s.team(r, mustInt(r.PathValue("teamId")))
+	if err != nil {
+		return err
+	}
+	u, err := s.requireUser(r)
+	if err != nil {
+		return err
+	}
+	if !s.canManageTeam(r, u, team) {
+		return forbidden("Only team admins can change roles")
+	}
+	return nil
+}
+
 func (s *Server) teamRoleFor(r *http.Request) (*store.Role, error) {
 	team, _, err := s.team(r, mustInt(r.PathValue("teamId")))
 	if err != nil {
@@ -63,9 +108,20 @@ func (s *Server) teamRoleFor(r *http.Request) (*store.Role, error) {
 	return role, nil
 }
 
+func (s *Server) getRole(w http.ResponseWriter, r *http.Request) error {
+	role, err := s.teamRoleFor(r)
+	if err != nil {
+		return err
+	}
+	return s.ok(w, role)
+}
+
 func (s *Server) updateRole(w http.ResponseWriter, r *http.Request) error {
 	role, err := s.teamRoleFor(r)
 	if err != nil {
+		return err
+	}
+	if err := s.requireRoleManage(r); err != nil {
 		return err
 	}
 	var in struct {
@@ -87,6 +143,16 @@ func (s *Server) deleteRole(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	if err := s.requireRoleManage(r); err != nil {
+		return err
+	}
+	if raw := r.URL.Query().Get("targetRoleId"); raw != "" {
+		if target, err := strconv.Atoi(raw); err == nil && target != role.ID {
+			if err := s.Store.ReassignRole(r.Context(), role.ID, target); err != nil {
+				return err
+			}
+		}
+	}
 	if err := s.Store.DeleteRole(r.Context(), role.ID); err != nil {
 		return err
 	}
@@ -98,11 +164,11 @@ func (s *Server) roleUsage(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	n, err := s.Store.RoleUsage(r.Context(), role.ID)
+	usage, err := s.Store.RoleUsageFull(r.Context(), role.ID)
 	if err != nil {
 		return err
 	}
-	return s.ok(w, map[string]any{"members": n})
+	return s.ok(w, usage)
 }
 
 // ---------------- team invites ----------------
@@ -120,12 +186,15 @@ func (s *Server) listTeamInvites(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) inviteCandidates(w http.ResponseWriter, r *http.Request) error {
-	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("search")))
+	if q == "" {
+		q = strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+	}
 	users, _ := s.Store.ListUsers(r.Context())
 	out := []map[string]any{}
 	for _, u := range users {
 		if q == "" || strings.Contains(strings.ToLower(u.Name), q) || strings.Contains(strings.ToLower(u.Email), q) {
-			out = append(out, map[string]any{"id": u.ID, "name": u.Name, "email": u.Email, "image": u.Image})
+			out = append(out, map[string]any{"userId": u.ID, "name": u.Name, "email": u.Email, "image": store.AvatarImage(u.ID, u.Image)})
 			if len(out) >= 20 {
 				break
 			}
@@ -149,7 +218,7 @@ func (s *Server) emailTeamInvite(w http.ResponseWriter, r *http.Request) error {
 	}
 	link := s.Cfg.AppURL + "/invite/" + v.Token
 	go s.Mail.Send(v.Email, "Join "+team.Name+" on "+ws.Name, "You have been invited to "+team.Name+".\n\nJoin here: "+link, "")
-	return s.ok(w, map[string]any{"ok": true, "link": link})
+	return s.ok(w, map[string]any{"emailQueued": s.Mail.Enabled()})
 }
 
 func (s *Server) renewTeamInvite(w http.ResponseWriter, r *http.Request) error {
@@ -165,7 +234,20 @@ func (s *Server) renewTeamInvite(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return notFound("Invite not found")
 	}
-	return s.ok(w, map[string]any{"invite": v, "link": s.Cfg.AppURL + "/invite/" + v.Token})
+	if v.Status != "pending" {
+		return statusErr(http.StatusConflict, "This invite is no longer pending")
+	}
+	renewed, err := s.Store.RenewInvite(r.Context(), v.ID, security.NewID(), time.Now().Add(14*24*time.Hour))
+	if err != nil {
+		return notFound("Invite not found")
+	}
+	link := s.Cfg.AppURL + "/invite/" + renewed.Token
+	go s.Mail.Send(renewed.Email, "Join "+team.Name, "You have been invited to "+team.Name+".\n\nJoin here: "+link, "")
+	ctx, err := s.Store.InviteContextByID(r.Context(), renewed.ID)
+	if err != nil {
+		return err
+	}
+	return s.created(w, inviteResultMap(ctx, s.Mail.Enabled(), false))
 }
 
 func (s *Server) deleteTeamInvite(w http.ResponseWriter, r *http.Request) error {
@@ -285,6 +367,9 @@ func (s *Server) updateTeamProject(w http.ResponseWriter, r *http.Request) error
 	if err != nil {
 		return err
 	}
+	if err := s.requireProjectManage(r, p); err != nil {
+		return err
+	}
 	var in map[string]any
 	if err := decodeJSON(r, &in); err != nil {
 		return err
@@ -302,6 +387,9 @@ func (s *Server) detachTeamProject(w http.ResponseWriter, r *http.Request) error
 	if err != nil {
 		return err
 	}
+	if err := s.requireProjectManage(r, p); err != nil {
+		return err
+	}
 	if err := s.Store.DeleteProject(r.Context(), p.ID); err != nil {
 		return err
 	}
@@ -313,13 +401,50 @@ func (s *Server) teamProjectMembers(w http.ResponseWriter, r *http.Request) erro
 	if err != nil {
 		return err
 	}
-	members, _ := s.Store.ProjectMembers(r.Context(), p.ID)
-	return s.ok(w, members)
+	members, _ := s.Store.ProjectMembersFull(r.Context(), p.ID)
+	search := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("search")))
+	kind := r.URL.Query().Get("kind")
+	filtered := []map[string]any{}
+	for _, m := range members {
+		isAgent, _ := m["isAgent"].(bool)
+		if kind == "agent" && !isAgent {
+			continue
+		}
+		if kind == "human" && isAgent {
+			continue
+		}
+		if search != "" {
+			name, _ := m["name"].(string)
+			email, _ := m["email"].(string)
+			username, _ := m["username"].(string)
+			if !strings.Contains(strings.ToLower(name), search) &&
+				!strings.Contains(strings.ToLower(email), search) &&
+				!strings.Contains(strings.ToLower(username), search) {
+				continue
+			}
+		}
+		filtered = append(filtered, m)
+	}
+	page := queryInt(r, "page", 1)
+	pageSize := queryInt(r, "pageSize", 50)
+	total := len(filtered)
+	start := (page - 1) * pageSize
+	if start > total {
+		start = total
+	}
+	end := start + pageSize
+	if end > total {
+		end = total
+	}
+	return s.ok(w, webPage(filtered[start:end], total, page, pageSize))
 }
 
 func (s *Server) archiveTeamProject(w http.ResponseWriter, r *http.Request) error {
 	p, err := s.teamProjectFor(r)
 	if err != nil {
+		return err
+	}
+	if err := s.requireProjectManage(r, p); err != nil {
 		return err
 	}
 	now := time.Now()
@@ -335,6 +460,9 @@ func (s *Server) restoreTeamProject(w http.ResponseWriter, r *http.Request) erro
 	if err != nil {
 		return err
 	}
+	if err := s.requireProjectManage(r, p); err != nil {
+		return err
+	}
 	p.ArchivedAt = nil
 	if err := s.Store.UpdateProject(r.Context(), p); err != nil {
 		return err
@@ -345,6 +473,9 @@ func (s *Server) restoreTeamProject(w http.ResponseWriter, r *http.Request) erro
 func (s *Server) copyTeamProject(w http.ResponseWriter, r *http.Request) error {
 	p, err := s.teamProjectFor(r)
 	if err != nil {
+		return err
+	}
+	if err := s.requireProjectManage(r, p); err != nil {
 		return err
 	}
 	u, _ := s.requireUser(r)
@@ -414,7 +545,7 @@ func (s *Server) createTeamGitConnection(w http.ResponseWriter, r *http.Request)
 	if in.Provider == "" {
 		in.Provider = "github"
 	}
-	id, err := s.Store.CreateGitConnection(r.Context(), ws.ID, in.Provider, in.BaseURL, in.Token)
+	id, err := s.Store.CreateGitConnection(r.Context(), ws.ID, in.Provider, in.BaseURL, s.encSecret(in.Token))
 	if err != nil {
 		return err
 	}
@@ -437,10 +568,19 @@ func (s *Server) deleteTeamGitConnection(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) teamGitRepositories(w http.ResponseWriter, r *http.Request) error {
-	if _, _, err := s.team(r, mustInt(r.PathValue("teamId"))); err != nil {
+	teamID := mustInt(r.PathValue("teamId"))
+	if _, _, err := s.team(r, teamID); err != nil {
 		return err
 	}
-	return s.ok(w, []any{})
+	connectionID, err := pathInt(r, "connectionId")
+	if err != nil {
+		return err
+	}
+	repos, err := s.Store.TeamSyncedRepositoriesForConnection(r.Context(), teamID, connectionID)
+	if err != nil {
+		return err
+	}
+	return s.ok(w, repos)
 }
 
 // ---------------- workspace extras ----------------
@@ -457,22 +597,41 @@ func (s *Server) managerCandidates(w http.ResponseWriter, r *http.Request) error
 	}
 	teams, _ := s.Store.Teams(r.Context(), ws.ID, "", true)
 	seen := map[string]bool{}
-	out := []store.User{}
+	out := []map[string]any{}
 	for _, t := range teams {
 		members, _ := s.Store.TeamMembers(r.Context(), t.ID)
 		for _, m := range members {
 			if !isManager[m.ID] && !seen[m.ID] {
 				seen[m.ID] = true
-				out = append(out, m.User)
+				u := m.User
+				out = append(out, map[string]any{"userId": u.ID, "name": u.Name,
+					"email": u.Email, "image": store.AvatarImage(u.ID, u.Image)})
 			}
 		}
 	}
 	return s.ok(w, out)
 }
 
+// requireWorkspaceManager is upstream's workspaceManager guard for the
+// workspace project-template and template-publisher routes: the workspace's
+// owner and admins manage them, a plain member does not.
+func (s *Server) requireWorkspaceManager(r *http.Request, ws *store.Workspace) error {
+	u, err := s.requireUser(r)
+	if err != nil {
+		return err
+	}
+	if !s.canAdminWorkspace(r, u, ws) {
+		return forbidden("Only workspace admins can manage project templates")
+	}
+	return nil
+}
+
 func (s *Server) listProjectTemplates(w http.ResponseWriter, r *http.Request) error {
 	ws, err := s.pathWorkspace(r)
 	if err != nil {
+		return err
+	}
+	if err := s.requireWorkspaceManager(r, ws); err != nil {
 		return err
 	}
 	items, err := s.Store.ProjectTemplates(r.Context(), ws.ID)
@@ -485,6 +644,9 @@ func (s *Server) listProjectTemplates(w http.ResponseWriter, r *http.Request) er
 func (s *Server) createProjectTemplate(w http.ResponseWriter, r *http.Request) error {
 	ws, err := s.pathWorkspace(r)
 	if err != nil {
+		return err
+	}
+	if err := s.requireWorkspaceManager(r, ws); err != nil {
 		return err
 	}
 	var in struct {
@@ -513,13 +675,24 @@ func (s *Server) createProjectTemplate(w http.ResponseWriter, r *http.Request) e
 }
 
 func (s *Server) previewProjectTemplate(w http.ResponseWriter, r *http.Request) error {
+	ws, err := s.pathWorkspace(r)
+	if err != nil {
+		return err
+	}
+	if err := s.requireWorkspaceManager(r, ws); err != nil {
+		return err
+	}
 	var in map[string]any
 	_ = decodeJSON(r, &in)
 	return s.ok(w, map[string]any{"name": in["name"], "description": in["description"], "snapshot": in["snapshot"], "projects": 1})
 }
 
 func (s *Server) importProjectTemplate(w http.ResponseWriter, r *http.Request) error {
-	if _, err := s.pathWorkspace(r); err != nil {
+	ws, err := s.pathWorkspace(r)
+	if err != nil {
+		return err
+	}
+	if err := s.requireWorkspaceManager(r, ws); err != nil {
 		return err
 	}
 	var in struct {
@@ -535,7 +708,11 @@ func (s *Server) importProjectTemplate(w http.ResponseWriter, r *http.Request) e
 }
 
 func (s *Server) workspaceTemplate(r *http.Request) (map[string]any, error) {
-	if _, err := s.pathWorkspace(r); err != nil {
+	ws, err := s.pathWorkspace(r)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.requireWorkspaceManager(r, ws); err != nil {
 		return nil, err
 	}
 	id, err := pathInt(r, "templateId")
@@ -605,12 +782,18 @@ func (s *Server) publishProjectTemplate(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) unpublishProjectTemplate(w http.ResponseWriter, r *http.Request) error {
+	if _, err := s.workspaceTemplate(r); err != nil {
+		return err
+	}
 	return s.ok(w, map[string]any{"ok": true})
 }
 
 func (s *Server) templatePublisher(w http.ResponseWriter, r *http.Request) error {
 	ws, err := s.pathWorkspace(r)
 	if err != nil {
+		return err
+	}
+	if err := s.requireWorkspaceManager(r, ws); err != nil {
 		return err
 	}
 	raw, _ := s.Store.Setting(r.Context(), "template-publisher:"+strconv.Itoa(ws.ID))
@@ -624,6 +807,9 @@ func (s *Server) templatePublisher(w http.ResponseWriter, r *http.Request) error
 func (s *Server) saveTemplatePublisher(w http.ResponseWriter, r *http.Request) error {
 	ws, err := s.pathWorkspace(r)
 	if err != nil {
+		return err
+	}
+	if err := s.requireWorkspaceManager(r, ws); err != nil {
 		return err
 	}
 	var in map[string]any
@@ -654,6 +840,13 @@ func (s *Server) saveWorkspaceIntegrationSettings(kind string) handlerFunc {
 		ws, err := s.pathWorkspace(r)
 		if err != nil {
 			return err
+		}
+		u, err := s.requireUser(r)
+		if err != nil {
+			return err
+		}
+		if !s.canAdminWorkspace(r, u, ws) {
+			return forbidden("Only workspace admins can change integration settings")
 		}
 		var in map[string]any
 		if err := decodeJSON(r, &in); err != nil {

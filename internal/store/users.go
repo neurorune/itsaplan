@@ -93,6 +93,7 @@ func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
 		if err != nil {
 			return nil, err
 		}
+		u.Image = AvatarImage(u.ID, u.Image)
 		out = append(out, *u)
 	}
 	return out, rows.Err()
@@ -160,7 +161,7 @@ func (s *Store) CreateAPIKey(ctx context.Context, id, userID, name, prefix, hash
 // UserByAPIKeyHash resolves a key to its owner, if not expired.
 func (s *Store) UserByAPIKeyHash(ctx context.Context, hash string) (*User, error) {
 	u, err := One(s.Pool.QueryRow(ctx, `
-		SELECT `+userCols+` FROM "user" u JOIN apikey k ON k.user_id=u.id
+		SELECT `+prefixed("u", userCols)+` FROM "user" u JOIN apikey k ON k.user_id=u.id
 		WHERE k.key_hash=$1 AND (k.expires_at IS NULL OR k.expires_at > now()) AND u.active`, hash), scanUser)
 	if err != nil {
 		return nil, err

@@ -35,10 +35,23 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, withWeb bool
 		st.Close()
 		return nil, err
 	}
-	blob, err := storage.NewLocal(cfg.StorageDir)
-	if err != nil {
-		st.Close()
-		return nil, err
+	var blob storage.BlobStore
+	if cfg.S3Endpoint != "" && cfg.S3Bucket != "" {
+		s3, serr := storage.NewS3(cfg.S3Endpoint, cfg.S3Bucket, cfg.S3Region, cfg.S3AccessKeyID,
+			cfg.S3SecretAccessKey, cfg.S3SessionToken, cfg.S3ForcePathStyle)
+		if serr != nil {
+			st.Close()
+			return nil, serr
+		}
+		blob = s3
+		log.Info("storage backend", "backend", "s3", "bucket", cfg.S3Bucket)
+	} else {
+		local, lerr := storage.NewLocal(cfg.StorageDir)
+		if lerr != nil {
+			st.Close()
+			return nil, lerr
+		}
+		blob = local
 	}
 	a := &App{Cfg: cfg, Store: st}
 	a.API = api.New(st, cfg, auth.New(st, cfg), cipher, blob, mailer.New(cfg, log), log)

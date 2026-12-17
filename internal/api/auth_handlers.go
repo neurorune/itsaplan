@@ -3,6 +3,8 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -36,6 +38,22 @@ func (s *Server) registerAuth(mux *http.ServeMux) {
 	mux.HandleFunc("GET /auth/invite/{token}", s.h(s.inviteInfo))
 	mux.HandleFunc("POST /auth/invite/{token}", s.h(s.acceptInvite))
 	mux.HandleFunc("POST /teams/{teamId}/invites", s.h(s.createInvite))
+	s.registerAuthOIDC(mux)
+	s.registerAuthAPIKeys(mux)
+	s.registerAuthCompat(mux)
+}
+
+// authSettings reads the runtime auth settings row (god:auth-settings).
+func (s *Server) authSettings(ctx context.Context) map[string]any {
+	out := map[string]any{}
+	if raw, err := s.Store.Setting(ctx, "god:auth-settings"); err == nil && raw != nil {
+		_ = json.Unmarshal(raw, &out)
+	}
+	return out
+}
+
+func (s *Server) authSettingsMap(r *http.Request) map[string]any {
+	return s.authSettings(r.Context())
 }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) error {
@@ -49,13 +67,50 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) error {
 
 func (s *Server) authConfig(w http.ResponseWriter, r *http.Request) error {
 	n, _ := s.Store.CountUsers(r.Context())
+	settings := s.authSettingsMap(r)
+	registration := "open"
+	if !s.Cfg.AllowSignup {
+		registration = "closed"
+	}
+	if v, ok := settings["registration"].(string); ok && v != "" {
+		registration = v
+	}
+	if v, ok := settings["allowSignup"].(bool); ok {
+		if v {
+			registration = "open"
+		} else {
+			registration = "closed"
+		}
+	}
+	if n == 0 {
+		registration = "open"
+	}
+	// god:oidc-settings takes precedence over the environment, so an admin can
+	// enable, disable or relabel SSO without a restart.
+	oidc := s.oidcSettings(r)
+	emailEnabled := s.Mail != nil && s.Mail.Enabled()
+	emailPassword := true
+	if v, ok := settings["emailPassword"].(bool); ok {
+		emailPassword = v
+	}
+	requireVerification, _ := settings["requireEmailVerification"].(bool)
+	magicLink, _ := settings["magicLink"].(bool)
 	return s.ok(w, map[string]any{
+		// Upstream/better-auth shape.
+		"registration":             registration,
+		"magicLink":                magicLink && emailEnabled,
+		"requireEmailVerification": requireVerification,
+		"emailEnabled":             emailEnabled,
+		"emailPassword":            emailPassword,
+		"google":                   false,
+		"oidc":                     oidc.Available(),
+		"oidcLabel":                oidc.Label,
+		"hasUsers":                 n > 0,
+		// Local web compatibility fields.
 		"setupRequired": n == 0,
 		"allowSignup":   s.Cfg.AllowSignup,
-		"oidc":          s.Cfg.OIDCIssuer != "",
-		"oidcName":      s.Cfg.OIDCName,
+		"oidcName":      oidc.Label,
 		"passkeys":      false,
-		"google":        false,
 		"appUrl":        s.Cfg.AppURL,
 	})
 }
@@ -69,6 +124,9 @@ type credentials struct {
 	WorkspaceName string `json:"workspaceName"`
 	Workspace     string `json:"workspace"`
 	TeamName      string `json:"teamName"`
+	// Optional profile photo sent by setup/sign-up clients: an absolute URL or
+	// a data URL. Uploaded files go through /me/avatar once signed in.
+	Image *string `json:"image"`
 }
 
 func validEmail(email string) bool {
@@ -145,6 +203,9 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) error {
 		u.Username = &uname
 	}
 	u.DisplayUsername = u.Username
+	if in.Image != nil {
+		setUserImage(u, in.Image)
+	}
 	if err := s.Store.CreateUser(r.Context(), u); err != nil {
 		return err
 	}
@@ -183,7 +244,7 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	setWorkspaceCookie(w, r, ws.Slug)
-	return s.ok(w, map[string]any{"user": u, "workspace": ws, "team": team, "project": proj})
+	return s.ok(w, map[string]any{"user": publicUser(u), "workspace": ws, "team": team, "project": proj})
 }
 
 const welcomeDoc = `# Welcome to It's a Plan
@@ -216,6 +277,9 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 	if login == "" {
 		login = in.Email
 	}
+	if login == "" {
+		login = in.Username
+	}
 	if login == "" || in.Password == "" {
 		return badRequest("Enter your email or username and password")
 	}
@@ -236,7 +300,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 	if ws, err := s.Store.FirstWorkspace(r.Context()); err == nil {
 		setWorkspaceCookie(w, r, ws.Slug)
 	}
-	return s.ok(w, map[string]any{"user": u})
+	return s.ok(w, map[string]any{"user": publicUser(u)})
 }
 
 func (s *Server) register(w http.ResponseWriter, r *http.Request) error {
@@ -269,6 +333,9 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) error {
 		Role: "member", Active: true, PasswordHash: &hash}
 	uname := s.uniqueUsername(r.Context(), in.Email)
 	u.Username, u.DisplayUsername = &uname, &uname
+	if in.Image != nil {
+		setUserImage(u, in.Image)
+	}
 	if err := s.Store.CreateUser(r.Context(), u); err != nil {
 		return err
 	}
@@ -289,7 +356,7 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) error {
 	if ws != nil {
 		setWorkspaceCookie(w, r, ws.Slug)
 	}
-	return s.created(w, map[string]any{"user": u})
+	return s.created(w, map[string]any{"user": publicUser(u)})
 }
 
 func setWorkspaceCookie(w http.ResponseWriter, r *http.Request, slug string) {
@@ -314,9 +381,21 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) error {
 	all := s.Store.IsWorkspaceManager(r.Context(), ws.ID, u.ID)
 	workspaces, _ := s.Store.Workspaces(r.Context(), u.ID, u.Role == "admin")
 	teams, _ := s.Store.Teams(r.Context(), ws.ID, u.ID, all)
+	wsList := make([]map[string]any, 0, len(workspaces))
+	for i := range workspaces {
+		wsList = append(wsList, s.Store.WorkspaceSummaryMap(r.Context(), &workspaces[i], u.ID))
+	}
+	teamList := make([]map[string]any, 0, len(teams))
+	for i := range teams {
+		if m, err := s.Store.TeamResponseMap(r.Context(), teams[i].ID, u.ID); err == nil {
+			m["permissions"] = webFullPermissions()
+			m["leads"] = s.teamLeads(r, teams[i].ID)
+			teamList = append(teamList, m)
+		}
+	}
 	prefs, _ := s.Store.UserPreference(r.Context(), u.ID)
 	unread, _ := s.Store.UnreadNotificationCount(r.Context(), u.ID)
-	return s.ok(w, map[string]any{"user": u, "workspace": ws, "workspaces": workspaces, "teams": teams,
+	return s.ok(w, map[string]any{"authenticated": true, "user": publicUser(u), "workspace": ws, "workspaces": wsList, "teams": teamList,
 		"preferences": prefs, "unread": unread})
 }
 
@@ -350,12 +429,12 @@ func (s *Server) updateMe(w http.ResponseWriter, r *http.Request) error {
 		u.Username, u.DisplayUsername = &name, &name
 	}
 	if in.Image != nil {
-		u.Image = in.Image
+		setUserImage(u, in.Image)
 	}
 	if err := s.Store.UpdateUser(r.Context(), u); err != nil {
 		return err
 	}
-	return s.ok(w, map[string]any{"user": u})
+	return s.ok(w, map[string]any{"user": publicUser(u)})
 }
 
 func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) error {
@@ -371,7 +450,7 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	if u.PasswordHash != nil && !security.CheckPassword(*u.PasswordHash, in.CurrentPassword) {
-		return forbidden("Current password is incorrect")
+		return badRequest("Current password is incorrect")
 	}
 	if err := validatePassword(in.NewPassword); err != nil {
 		return err
@@ -380,6 +459,13 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) error {
 	if err := s.Store.SetPassword(r.Context(), u.ID, hash); err != nil {
 		return err
 	}
+	// A changed password ends every other session, as the SQLite edition and
+	// the better-auth client expect.
+	keepID := ""
+	if st := auth.SessionFrom(r.Context()); st != nil {
+		keepID = st.ID
+	}
+	_ = s.Store.DeleteOtherSessions(r.Context(), u.ID, keepID)
 	return s.ok(w, map[string]any{"ok": true})
 }
 
@@ -459,11 +545,12 @@ func (s *Server) createAPIKey(w http.ResponseWriter, r *http.Request) error {
 	secret := "plan_" + security.Token(24)
 	prefix := secret[:12]
 	id := security.NewID()
-	if err := s.Store.CreateAPIKey(r.Context(), id, u.ID, strings.TrimSpace(in.Name), prefix, security.HashToken(secret), nil); err != nil {
+	expires := time.Now().Add(90 * 24 * time.Hour)
+	if err := s.Store.CreateAPIKey(r.Context(), id, u.ID, strings.TrimSpace(in.Name), prefix, security.HashToken(secret), &expires); err != nil {
 		return err
 	}
 	return s.created(w, map[string]any{"id": id, "name": in.Name, "prefix": prefix, "key": secret,
-		"createdAt": time.Now()})
+		"createdAt": time.Now(), "expiresAt": expires})
 }
 
 func (s *Server) deleteAPIKey(w http.ResponseWriter, r *http.Request) error {
@@ -484,7 +571,21 @@ func (s *Server) forgotPassword(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeJSON(r, &in); err != nil {
 		return err
 	}
-	if u, err := s.Store.UserByEmail(r.Context(), strings.TrimSpace(in.Email)); err == nil && !u.IsAgent {
+	email := strings.ToLower(strings.TrimSpace(in.Email))
+	// Bound reset mail per address and per caller, with the same generic answer
+	// whether or not the address exists: no enumeration, no mail flood.
+	ip := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && host != "" {
+		ip = host
+	}
+	emailKey := "reset|" + email
+	ipKey := "reset-ip|" + ip
+	if !authAllow(emailKey) || !authAllow(ipKey) {
+		return s.ok(w, map[string]any{"ok": true})
+	}
+	authFail(emailKey)
+	authFail(ipKey)
+	if u, err := s.Store.UserByEmail(r.Context(), email); err == nil && !u.IsAgent {
 		token := security.Token(32)
 		_ = s.Store.CreateVerification(r.Context(), security.NewID(), "reset", u.Email, token, time.Hour)
 		link := s.Cfg.AppURL + "/reset-password?token=" + token
@@ -519,6 +620,8 @@ func (s *Server) resetPassword(w http.ResponseWriter, r *http.Request) error {
 	if err := s.Store.SetPassword(r.Context(), u.ID, hash); err != nil {
 		return err
 	}
+	// A reset proves mailbox control, not the old password: end every session.
+	_ = s.Store.DeleteOtherSessions(r.Context(), u.ID, "")
 	return s.ok(w, map[string]any{"ok": true})
 }
 
@@ -552,24 +655,44 @@ func (s *Server) createInvite(w http.ResponseWriter, r *http.Request) error {
 	if in.Role == "" {
 		in.Role = "member"
 	}
-	if in.Role != "member" && in.Role != "admin" {
-		return badRequest("Role must be member or admin")
+	switch in.Role {
+	case "member", "admin", "manager", "owner":
+	default:
+		return badRequest("Role must be member, manager or owner")
 	}
-	token := security.Token(32)
-	payload, _ := json.Marshal(map[string]any{"email": in.Email, "teamId": team.ID, "role": in.Role, "workspace": ws.Slug})
-	_ = s.Store.CreateVerification(r.Context(), security.NewID(), "invite", string(payload), token, 14*24*time.Hour)
-	link := s.Cfg.AppURL + "/invite/" + token
+	invite, err := s.Store.CreateInvite(r.Context(), team.ID, nil, in.Email, in.Role, nil, nil, u.ID)
+	if err != nil {
+		if errors.Is(err, store.ErrInvitePending) {
+			return statusErr(http.StatusConflict, "A pending invite for this email already exists")
+		}
+		return err
+	}
+	_ = s.Store.SetInviteExpiry(r.Context(), invite.ID, time.Now().Add(14*24*time.Hour))
+	link := s.Cfg.AppURL + "/invite/" + invite.Token
 	text := "You have been invited to " + team.Name + " in " + ws.Name + ".\n\nJoin here: " + link
 	go s.Mail.Send(in.Email, "Join "+ws.Name+" on It's a Plan", text,
 		mailer.Wrap("You're invited", `<p>You have been invited to <b>`+team.Name+`</b> in <b>`+ws.Name+`</b>.</p><p><a href="`+link+`" style="display:inline-block;background:#7c5cff;color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none">Accept the invite</a></p>`, s.Cfg.AppURL))
-	return s.created(w, map[string]any{"ok": true, "email": in.Email, "link": link})
+	ctx, err := s.Store.InviteContextByID(r.Context(), invite.ID)
+	if err != nil {
+		return err
+	}
+	return s.created(w, inviteResultMap(ctx, s.Mail.Enabled(), false))
 }
 
 func (s *Server) inviteInfo(w http.ResponseWriter, r *http.Request) error {
 	token := r.PathValue("token")
 	raw, err := s.Store.PeekVerification(r.Context(), "invite", token)
 	if err != nil {
-		return notFound("This invite is invalid or has expired")
+		// The upstream invite flow keeps its grants in team_invite; the legacy
+		// verification token is only the older shape of the same link.
+		v, verr := s.Store.InviteContextByToken(r.Context(), token)
+		if verr != nil {
+			return notFound("This invite is invalid or has expired")
+		}
+		exists := s.Store.UserEmailExists(r.Context(), v.Email)
+		return s.ok(w, map[string]any{"email": v.Email, "teamName": v.TeamName,
+			"workspaceName": v.WorkspaceName, "role": v.TeamRole,
+			"existingAccount": exists, "userExists": exists})
 	}
 	var p struct {
 		Email     string `json:"email"`
@@ -598,22 +721,35 @@ func (s *Server) inviteInfo(w http.ResponseWriter, r *http.Request) error {
 func (s *Server) acceptInvite(w http.ResponseWriter, r *http.Request) error {
 	token := r.PathValue("token")
 	raw, err := s.Store.PeekVerification(r.Context(), "invite", token)
-	if err != nil {
-		return notFound("This invite is invalid or has expired")
-	}
+	var legacy bool
 	var p struct {
 		Email     string `json:"email"`
 		TeamID    int    `json:"teamId"`
 		Role      string `json:"role"`
 		Workspace string `json:"workspace"`
 	}
-	_ = json.Unmarshal([]byte(raw), &p)
+	var grant *store.InviteContext
+	if err != nil {
+		// The upstream invite flow keeps its grants in team_invite; the legacy
+		// verification token is only the older shape of the same link.
+		v, verr := s.Store.InviteContextByToken(r.Context(), token)
+		if verr != nil {
+			return notFound("This invite is invalid or has expired")
+		}
+		grant = v
+		p.Email, p.TeamID, p.Role, p.Workspace = v.Email, v.TeamID, v.TeamRole, v.WorkspaceSlug
+	} else {
+		legacy = true
+		_ = json.Unmarshal([]byte(raw), &p)
+	}
 	var in credentials
 	if err := decodeJSON(r, &in); err != nil {
 		return err
 	}
 	var u *store.User
-	if existing, err := s.Store.UserByEmail(r.Context(), p.Email); err == nil {
+	if session, _ := s.requireUser(r); session != nil && strings.EqualFold(session.Email, p.Email) {
+		u = session
+	} else if existing, err := s.Store.UserByEmail(r.Context(), p.Email); err == nil {
 		if !security.CheckPassword(deref(existing.PasswordHash), in.Password) {
 			return statusErr(http.StatusUnauthorized, "Incorrect password for this account")
 		}
@@ -634,9 +770,18 @@ func (s *Server) acceptInvite(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 	}
-	_, _, _ = s.Store.ConsumeVerification(r.Context(), "invite", token)
-	if err := s.Store.AddTeamMember(r.Context(), p.TeamID, u.ID, p.Role); err != nil {
-		return err
+	if legacy {
+		_, _, _ = s.Store.ConsumeVerification(r.Context(), "invite", token)
+		if err := s.Store.AddTeamMember(r.Context(), p.TeamID, u.ID, p.Role); err != nil {
+			return err
+		}
+	} else {
+		if grant.Status != "pending" {
+			return notFound("Invite not found")
+		}
+		if _, err := s.Store.RespondInvite(r.Context(), grant.ID, u.ID, "accepted"); err != nil {
+			return err
+		}
 	}
 	if err := s.Auth.CreateSession(w, r, u); err != nil {
 		return err
@@ -646,7 +791,7 @@ func (s *Server) acceptInvite(w http.ResponseWriter, r *http.Request) error {
 			setWorkspaceCookie(w, r, ws.Slug)
 		}
 	}
-	return s.ok(w, map[string]any{"user": u})
+	return s.ok(w, map[string]any{"user": publicUser(u)})
 }
 
 func authAllow(key string) bool { return auth.AllowLogin(key) }

@@ -25,11 +25,13 @@ func (s *Server) registerProjects(mux *http.ServeMux) {
 	mux.HandleFunc("POST /projects/{projectRef}/columns/reorder", s.h(s.reorderColumns))
 
 	mux.HandleFunc("GET /projects/{projectRef}/issue-types", s.h(s.listIssueTypes))
+	mux.HandleFunc("GET /projects/{projectRef}/issue-types/{typeId}", s.h(s.getIssueType))
 	mux.HandleFunc("POST /projects/{projectRef}/issue-types", s.h(s.createIssueType))
 	mux.HandleFunc("PATCH /projects/{projectRef}/issue-types/{typeId}", s.h(s.updateIssueType))
 	mux.HandleFunc("DELETE /projects/{projectRef}/issue-types/{typeId}", s.h(s.deleteIssueType))
 
 	mux.HandleFunc("GET /projects/{projectRef}/labels", s.h(s.listLabels))
+	mux.HandleFunc("GET /projects/{projectRef}/labels/{labelId}", s.h(s.getLabel))
 	mux.HandleFunc("POST /projects/{projectRef}/labels", s.h(s.createLabel))
 	mux.HandleFunc("PATCH /projects/{projectRef}/labels/{labelId}", s.h(s.updateLabel))
 	mux.HandleFunc("DELETE /projects/{projectRef}/labels/{labelId}", s.h(s.deleteLabel))
@@ -70,17 +72,11 @@ func (s *Server) getProject(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	u, _ := s.requireUser(r)
-	columns, _ := s.Store.Columns(r.Context(), p.ID)
-	types, _ := s.Store.IssueTypes(r.Context(), p.ID)
-	labels, _ := s.Store.Labels(r.Context(), p.ID)
-	groups, _ := s.Store.LabelGroups(r.Context(), p.ID)
-	members, _ := s.Store.ProjectMembers(r.Context(), p.ID)
-	views, _ := s.Store.Views(r.Context(), p.ID, u.ID)
-	cycles, _ := s.Store.Cycles(r.Context(), p.ID, false)
-	initiatives, _ := s.Store.Initiatives(r.Context(), p.ID, "")
-	return s.ok(w, map[string]any{"project": p, "team": team, "workspace": ws, "columns": columns,
-		"issueTypes": types, "labels": labels, "labelGroups": groups, "members": members, "views": views,
-		"cycles": cycles, "initiatives": initiatives, "canManage": s.canManageProject(r, u, p)})
+	scaffold, err := s.webProjectScaffold(r, p, team, ws, u)
+	if err != nil {
+		return err
+	}
+	return s.ok(w, scaffold)
 }
 
 func (s *Server) updateProject(w http.ResponseWriter, r *http.Request) error {
@@ -182,11 +178,54 @@ func (s *Server) listProjectMembers(w http.ResponseWriter, r *http.Request) erro
 	if err != nil {
 		return err
 	}
-	members, err := s.Store.ProjectMembers(r.Context(), p.ID)
+	rows, err := s.Store.ProjectMembersFull(r.Context(), p.ID)
 	if err != nil {
 		return err
 	}
-	return s.ok(w, members)
+	search := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("search")))
+	kind := r.URL.Query().Get("kind")
+	items := []map[string]any{}
+	owners := 0
+	for _, m := range rows {
+		role, _ := m["role"].(string)
+		if role == "owner" {
+			owners++
+		}
+		if kind == "agent" {
+			if isAgent, _ := m["isAgent"].(bool); !isAgent {
+				continue
+			}
+		} else if kind == "human" {
+			if isAgent, _ := m["isAgent"].(bool); isAgent {
+				continue
+			}
+		}
+		if search != "" {
+			name, _ := m["name"].(string)
+			email, _ := m["email"].(string)
+			username, _ := m["username"].(string)
+			if !strings.Contains(strings.ToLower(name), search) &&
+				!strings.Contains(strings.ToLower(email), search) &&
+				!strings.Contains(strings.ToLower(username), search) {
+				continue
+			}
+		}
+		items = append(items, m)
+	}
+	page := queryInt(r, "page", 1)
+	pageSize := queryInt(r, "pageSize", 50)
+	total := len(items)
+	start := (page - 1) * pageSize
+	if start > total {
+		start = total
+	}
+	end := start + pageSize
+	if end > total {
+		end = total
+	}
+	out := webPage(items[start:end], total, page, pageSize)
+	out["ownerCount"] = owners
+	return s.ok(w, out)
 }
 
 func (s *Server) upsertProjectMember(w http.ResponseWriter, r *http.Request) error {
@@ -369,12 +408,17 @@ func (s *Server) reorderColumns(w http.ResponseWriter, r *http.Request) error {
 		return forbidden("Only project admins can edit the workflow")
 	}
 	var in struct {
-		IDs []int `json:"ids"`
+		OrderedIDs []int `json:"orderedIds"`
+		IDs        []int `json:"ids"`
 	}
 	if err := decodeJSON(r, &in); err != nil {
 		return err
 	}
-	for i, id := range in.IDs {
+	ids := in.OrderedIDs
+	if len(ids) == 0 {
+		ids = in.IDs
+	}
+	for i, id := range ids {
 		c, err := s.Store.ColumnByID(r.Context(), id)
 		if err != nil || c.ProjectID != p.ID {
 			continue
@@ -400,6 +444,24 @@ func (s *Server) listIssueTypes(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	return s.ok(w, types)
+}
+
+func (s *Server) getIssueType(w http.ResponseWriter, r *http.Request) error {
+	p, _, _, err := s.project(r, r.PathValue("projectRef"))
+	if err != nil {
+		return err
+	}
+	id, err := pathInt(r, "typeId")
+	if err != nil {
+		return err
+	}
+	types, _ := s.Store.IssueTypes(r.Context(), p.ID)
+	for _, t := range types {
+		if t.ID == id {
+			return s.ok(w, t)
+		}
+	}
+	return notFound("Type not found")
 }
 
 func (s *Server) createIssueType(w http.ResponseWriter, r *http.Request) error {
@@ -490,6 +552,24 @@ func (s *Server) listLabels(w http.ResponseWriter, r *http.Request) error {
 	labels, _ := s.Store.Labels(r.Context(), p.ID)
 	groups, _ := s.Store.LabelGroups(r.Context(), p.ID)
 	return s.ok(w, map[string]any{"labels": labels, "groups": groups})
+}
+
+func (s *Server) getLabel(w http.ResponseWriter, r *http.Request) error {
+	p, _, _, err := s.project(r, r.PathValue("projectRef"))
+	if err != nil {
+		return err
+	}
+	id, err := pathInt(r, "labelId")
+	if err != nil {
+		return err
+	}
+	labels, _ := s.Store.Labels(r.Context(), p.ID)
+	for _, l := range labels {
+		if l.ID == id {
+			return s.ok(w, l)
+		}
+	}
+	return notFound("Label not found")
 }
 
 func (s *Server) createLabel(w http.ResponseWriter, r *http.Request) error {

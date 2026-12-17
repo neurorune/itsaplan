@@ -130,12 +130,17 @@ func (s *Server) reorderViews(w http.ResponseWriter, r *http.Request) error {
 	}
 	u, _ := s.requireUser(r)
 	var in struct {
-		IDs []int `json:"ids"`
+		OrderedIDs []int `json:"orderedIds"`
+		IDs        []int `json:"ids"`
 	}
 	if err := decodeJSON(r, &in); err != nil {
 		return err
 	}
-	for i, id := range in.IDs {
+	ids := in.OrderedIDs
+	if len(ids) == 0 {
+		ids = in.IDs
+	}
+	for i, id := range ids {
 		v, err := s.Store.ViewByID(r.Context(), id)
 		if err != nil || v.ProjectID != p.ID {
 			continue
@@ -214,7 +219,8 @@ func (s *Server) columnIssueCount(w http.ResponseWriter, r *http.Request) error 
 }
 
 func (s *Server) documentAssetFromChat(w http.ResponseWriter, r *http.Request) error {
-	if _, err := s.requireUser(r); err != nil {
+	u, err := s.requireUser(r)
+	if err != nil {
 		return err
 	}
 	var in struct {
@@ -236,7 +242,7 @@ func (s *Server) documentAssetFromChat(w http.ResponseWriter, r *http.Request) e
 	if err != nil {
 		return err
 	}
-	asset, err := s.Store.CreateDocumentAsset(r.Context(), docID, key, a.Filename, a.ContentType, a.SizeBytes)
+	asset, err := s.Store.CreateDocumentAsset(r.Context(), docID, u.ID, key, a.Filename, a.ContentType, a.SizeBytes)
 	if err != nil {
 		return err
 	}
@@ -249,12 +255,17 @@ func (s *Server) reorderIssueChecklists(w http.ResponseWriter, r *http.Request) 
 		return err
 	}
 	var in struct {
-		IDs []int `json:"ids"`
+		OrderedIDs []int `json:"orderedIds"`
+		IDs        []int `json:"ids"`
 	}
 	if err := decodeJSON(r, &in); err != nil {
 		return err
 	}
-	if err := s.Store.ReorderChecklists(r.Context(), x.ID, in.IDs); err != nil {
+	ids := in.OrderedIDs
+	if len(ids) == 0 {
+		ids = in.IDs
+	}
+	if err := s.Store.ReorderChecklists(r.Context(), x.ID, ids); err != nil {
 		return err
 	}
 	list, _ := s.Store.Checklists(r.Context(), x.ID)
@@ -278,15 +289,21 @@ func (s *Server) reorderChecklistItems(w http.ResponseWriter, r *http.Request) e
 		return err
 	}
 	var in struct {
-		IDs []int `json:"ids"`
+		OrderedIDs []int `json:"orderedIds"`
+		IDs        []int `json:"ids"`
 	}
 	if err := decodeJSON(r, &in); err != nil {
 		return err
 	}
-	if err := s.Store.ReorderChecklistItems(r.Context(), id, in.IDs); err != nil {
+	ids := in.OrderedIDs
+	if len(ids) == 0 {
+		ids = in.IDs
+	}
+	if err := s.Store.ReorderChecklistItems(r.Context(), id, ids); err != nil {
 		return err
 	}
-	return s.ok(w, map[string]any{"ok": true})
+	items, _ := s.Store.ChecklistItems(r.Context(), id)
+	return s.ok(w, items)
 }
 
 func skillFiles(v any) []any {
@@ -455,6 +472,9 @@ func (s *Server) discoverGithubSkills(w http.ResponseWriter, r *http.Request) er
 func (s *Server) deleteTemplatePublisher(w http.ResponseWriter, r *http.Request) error {
 	ws, err := s.pathWorkspace(r)
 	if err != nil {
+		return err
+	}
+	if err := s.requireWorkspaceManager(r, ws); err != nil {
 		return err
 	}
 	if err := s.Store.SetSetting(r.Context(), "template-publisher:"+strconv.Itoa(ws.ID), map[string]any{}); err != nil {

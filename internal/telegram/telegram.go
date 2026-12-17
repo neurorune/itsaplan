@@ -50,6 +50,19 @@ type apiResponse struct {
 	Result      json.RawMessage `json:"result"`
 }
 
+// APIError is a non-OK Telegram response. Code is the HTTP status.
+type APIError struct {
+	Code        int
+	Description string
+}
+
+func (e *APIError) Error() string {
+	if e.Description != "" {
+		return fmt.Sprintf("telegram: %s (%d)", e.Description, e.Code)
+	}
+	return fmt.Sprintf("telegram: HTTP %d", e.Code)
+}
+
 func (c *Client) call(ctx context.Context, method string, payload any) (json.RawMessage, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -69,10 +82,10 @@ func (c *Client) call(ctx context.Context, method string, payload any) (json.Raw
 	data, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	var out apiResponse
 	if err := json.Unmarshal(data, &out); err != nil {
-		return nil, fmt.Errorf("telegram: %s", res.Status)
+		return nil, &APIError{Code: res.StatusCode, Description: res.Status}
 	}
 	if !out.OK {
-		return nil, fmt.Errorf("telegram: %s", out.Description)
+		return nil, &APIError{Code: res.StatusCode, Description: out.Description}
 	}
 	return out.Result, nil
 }
@@ -96,5 +109,18 @@ func (c *Client) SendMessage(ctx context.Context, chatID int64, text string) err
 	_, err := c.call(ctx, "sendMessage", map[string]any{
 		"chat_id": chatID, "text": text, "disable_web_page_preview": true,
 	})
+	return err
+}
+
+// BotCommand is one entry in the command menu shown by Telegram clients.
+type BotCommand struct {
+	Command     string `json:"command"`
+	Description string `json:"description"`
+}
+
+// SetMyCommands publishes the command menu. It is best-effort: clients that
+// do not support it keep working with plain text commands.
+func (c *Client) SetMyCommands(ctx context.Context, commands []BotCommand) error {
+	_, err := c.call(ctx, "setMyCommands", map[string]any{"commands": commands})
 	return err
 }

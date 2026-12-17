@@ -69,6 +69,7 @@ func (a *Authenticator) CreateSession(w http.ResponseWriter, r *http.Request, u 
 		Name:     CookieName,
 		Value:    token,
 		Path:     "/",
+		Domain:   a.Cfg.CookieDomain,
 		Expires:  time.Now().Add(a.Cfg.SessionTTL),
 		MaxAge:   int(a.Cfg.SessionTTL.Seconds()),
 		HttpOnly: true,
@@ -85,7 +86,17 @@ func (a *Authenticator) Logout(w http.ResponseWriter, r *http.Request) {
 			a.Store.DeleteSession(r.Context(), sess.ID)
 		}
 	}
-	http.SetCookie(w, &http.Cookie{Name: CookieName, Value: "", Path: "/", MaxAge: -1, HttpOnly: true})
+	http.SetCookie(w, &http.Cookie{
+		Name:     CookieName,
+		Value:    "",
+		Path:     "/",
+		Domain:   a.Cfg.CookieDomain,
+		MaxAge:   -1,
+		Expires:  time.Unix(1, 0),
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   strings.HasPrefix(a.Cfg.AppURL, "https://"),
+	})
 }
 
 // CurrentUser resolves the user from the session cookie, a bearer API key or
@@ -104,9 +115,6 @@ func (a *Authenticator) CurrentUser(r *http.Request) (*store.User, *store.Sessio
 	}
 	if key == "" {
 		key = r.Header.Get("X-API-Key")
-	}
-	if key == "" {
-		key = r.URL.Query().Get("api_key")
 	}
 	if key != "" {
 		if u, err := a.Store.UserByAPIKeyHash(ctx, security.HashToken(key)); err == nil {
@@ -190,27 +198,48 @@ func writeJSONBody(w http.ResponseWriter, v any) {
 }
 
 // CheckOrigin rejects cross-site mutations. SameSite=Lax already blocks most
-// CSRF; this closes the gaps for API-key and fetch callers.
+// CSRF; this closes the gaps for API-key and fetch callers. APP_URL may list
+// multiple comma-separated trusted origins, matching upstream.
 func CheckOrigin(r *http.Request, appURL string) bool {
 	switch r.Method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
 		return true
 	}
-	origin := r.Header.Get("Origin")
-	if origin == "" {
-		// Non-browser clients (curl, runners) do not send Origin.
-		return true
+	// Fetch metadata is set by browsers and cannot be forged by a page.
+	switch strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))) {
+	case "cross-site":
+		return false
 	}
-	allowed, err := url.Parse(appURL)
-	if err != nil {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		// Some browsers omit Origin on GET/HEAD; for writes check Referer
+		// when it is present, but still allow non-browser clients (curl,
+		// runners) that send neither.
+		if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
+			u, err := url.Parse(ref)
+			if err != nil {
+				return false
+			}
+			origin = u.Scheme + "://" + u.Host
+		} else {
+			return true
+		}
+	}
+	if strings.EqualFold(origin, "null") {
 		return false
 	}
 	u, err := url.Parse(origin)
-	if err != nil {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return false
 	}
-	if strings.EqualFold(u.Host, allowed.Host) {
-		return true
+	for _, part := range strings.Split(appURL, ",") {
+		allowed, err := url.Parse(strings.TrimRight(strings.TrimSpace(part), "/"))
+		if err != nil || allowed.Host == "" {
+			continue
+		}
+		if strings.EqualFold(u.Host, allowed.Host) {
+			return true
+		}
 	}
 	// Also allow the request's own host (covers custom domains and proxies).
 	if strings.EqualFold(u.Host, r.Host) {
